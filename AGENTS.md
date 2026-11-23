@@ -1,5 +1,13 @@
 # ZapFast agent guide
 
+## CI allocation for this fork
+
+- Read [CI_RESOURCE_POLICY.md](CI_RESOURCE_POLICY.md) before changing or launching cloud builds.
+- This is the public fork `daviidevvvv/zapfast`: keep standard GitHub-hosted runners. Azure is not assigned to this project; do not enable inherited release/deployment workflows just to test this policy.
+- The CI orchestrator owns provider allocation; the product agent owns source changes and platform coverage. Preserve upstream product rules and other agents' current changes.
+- For CI or documentation-only maintenance, run relevant configuration/policy checks; full application builds are for changes that affect the application.
+- Do not enable paid capacity or automatically switch providers when quota is exhausted. Report completed checks and what remains unrun.
+
 ZapFast is a small native WhatsApp client: Rust, egui, and the
 [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust) library for the
 protocol. These notes are for coding agents and new contributors.
