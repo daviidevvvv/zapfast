@@ -8307,9 +8307,14 @@ fn content(
             }
         }
         Content::Sticker {
-            media, animated, ..
+            media,
+            animated,
+            has_audio,
         } => {
-            picture(ui, view, message, media, width, Some(*animated), actions);
+            let rect = picture(ui, view, message, media, width, Some(*animated), actions);
+            if *has_audio {
+                audio_sticker_badge(ui, rect);
+            }
             None
         }
         Content::Video {
@@ -10471,6 +10476,25 @@ fn picture(
         });
     }
     rect
+}
+
+/// Marks an audio sticker whose sound plays on the phone.
+fn audio_sticker_badge(ui: &egui::Ui, rect: Rect) {
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    const RADIUS: f32 = 11.0;
+    const INSET: f32 = 6.0;
+    let center = pos2(rect.left() + INSET + RADIUS, rect.bottom() - INSET - RADIUS);
+    let painter = ui.painter();
+    painter.circle_filled(center, RADIUS, Color32::from_black_alpha(150));
+    painter.text(
+        center,
+        Align2::CENTER_CENTER,
+        "🔊",
+        egui::FontId::proportional(12.0),
+        Color32::WHITE,
+    );
 }
 
 /// Reports a downloaded picture or sticker that could not be drawn, so the app
