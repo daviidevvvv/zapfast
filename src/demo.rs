@@ -767,6 +767,7 @@ pub fn populate(app: &mut App) {
                         Some(256),
                     ),
                     animated: true,
+                    has_audio: false,
                 },
             );
             if let Content::Sticker { media, .. } = &mut row.content {
@@ -1764,6 +1765,24 @@ fn bubbles_sample(app: &mut App) {
     app.open_chat = Some(id.into());
     app.typing.clear();
     app.scroll_to_bottom = true;
+}
+
+/// A received audio sticker with its picture already cached.
+fn audio_sticker_sample(app: &mut App) {
+    let chat = SAMPLES[0].id;
+    let (_, path) = sample_files(app);
+    let mut content = crate::backend::demo_audio_sticker(stock::ANIMATED_STICKER.len() as u64);
+    if let Content::Sticker { media, .. } = &mut content {
+        media.path = Some(path);
+    }
+    app.conversations.entry(chat.into()).or_default().messages = vec![message(
+        chat,
+        "demo-audio-sticker",
+        false,
+        crate::util::now() - 60,
+        content,
+    )];
+    app.open_chat = Some(chat.into());
 }
 
 /// A motion photo with its clip downloaded. `playing` plays it in the bubble.
@@ -3923,6 +3942,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
             }
             "sticker-search" => sticker_sample(app, crate::model::StickerShelf::Recent, "laugh"),
             "sticker-animated" => animated_sticker_sample(app),
+            "audio-sticker" => audio_sticker_sample(app),
             "sticker-add" => sticker_sample(app, crate::model::StickerShelf::Add, ""),
             // A received sticker shown large, not yet a favorite.
             "sticker-view" => {
@@ -9787,6 +9807,7 @@ mod tests {
             "sticker-pack",
             "sticker-search",
             "sticker-animated",
+            "audio-sticker",
             "sticker-add",
             "sticker-view",
             "sticker-pack-message",
@@ -13948,6 +13969,7 @@ mod tests {
         if let Content::Sticker {
             media,
             animated: flag,
+            ..
         } = &mut row.content
         {
             media.path = Some(path.clone());

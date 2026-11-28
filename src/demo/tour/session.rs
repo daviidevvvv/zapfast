@@ -175,6 +175,7 @@ pub fn respond(app: &mut App) {
                     Content::Sticker {
                         media,
                         animated: false,
+                        has_audio: false,
                     },
                 );
                 row.quoted = quoting.and_then(|id| quote(app, &chat, id));

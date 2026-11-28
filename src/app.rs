@@ -345,6 +345,10 @@ pub(crate) fn can_select(content: &Content) -> bool {
             | Content::PhoneOnly { .. }
             | Content::Unsupported { .. }
             | Content::Poll { .. }
+            | Content::Sticker {
+                has_audio: true,
+                ..
+            }
             | Content::Interactive { .. }
             | Content::Call { .. }
             | Content::DisappearingTimer { .. }
@@ -18221,6 +18225,7 @@ mod tests {
         sticker.content = Content::Sticker {
             media: media(Some(paths[3].clone())),
             animated: false,
+            has_audio: false,
         };
         rows.push(sticker);
         let mut pending = message("chat", "pending", 7);

@@ -1102,7 +1102,7 @@ pub async fn run(
     };
     worker.load_state();
     worker.backfill();
-    worker.backfill_lottie_stickers();
+    worker.backfill_wrapped_stickers();
     worker.backfill_media_albums();
     worker.backfill_video_notes();
     worker.backfill_view_once();
@@ -2721,17 +2721,17 @@ impl Worker {
         }
     }
 
-    /// Reclassify previously unsupported Lottie stickers without replaying
-    /// the entire message archive. Raw protobufs retain the media keys.
-    fn backfill_lottie_stickers(&mut self) {
-        const KEY: &str = "lottie_stickers";
+    /// Reclassify previously unsupported Lottie and audio stickers using
+    /// their original media keys.
+    fn backfill_wrapped_stickers(&mut self) {
+        const KEY: &str = "wrapped_stickers";
         if self.archive.meta(KEY).ok().flatten().as_deref() == Some("1") {
             return;
         }
         let rows = match self.archive.unsupported_with_raw() {
             Ok(rows) => rows,
             Err(error) => {
-                log::warn!("could not read archived Lottie stickers: {error}");
+                log::warn!("could not read archived wrapped stickers: {error}");
                 return;
             }
         };
@@ -2741,32 +2741,36 @@ impl Worker {
             let Ok(message) = wa::Message::decode_from_slice(&raw) else {
                 continue;
             };
-            if !message.get_base_message().lottie_sticker_message.is_set() {
+            let base = message.get_base_message();
+            if !base.lottie_sticker_message.is_set() && !base.audio_sticker_message.is_set() {
                 continue;
             }
             let Some(content @ Content::Sticker { .. }) = classify(&message) else {
                 continue;
             };
-            let Some(old) = self.archive.message(&chat, &id).ok().flatten() else {
-                continue;
+            match self.archive.message(&chat, &id) {
+                Ok(Some(old)) if !old.edited => {}
+                Ok(_) => continue,
+                Err(error) => {
+                    log::warn!("could not read an archived sticker: {error}");
+                    failed = true;
+                    continue;
+                }
             };
-            if old.edited {
-                continue;
-            }
             match self.archive.set_content(&chat, &id, &content, false) {
                 Ok(true) => updated += 1,
                 Ok(false) => {}
                 Err(error) => {
-                    log::warn!("could not reclassify archived Lottie sticker: {error}");
+                    log::warn!("could not reclassify archived wrapped sticker: {error}");
                     failed = true;
                 }
             }
         }
         if !failed && let Err(error) = self.archive.set_meta(KEY, "1") {
-            log::warn!("could not mark Lottie archive migration complete: {error}");
+            log::warn!("could not mark wrapped sticker archive migration complete: {error}");
         }
         if updated > 0 {
-            log::info!("reclassified {updated} archived Lottie stickers");
+            log::info!("reclassified {updated} archived wrapped stickers");
             self.emit_chats();
         }
     }
@@ -10051,6 +10055,10 @@ impl Worker {
                 | Content::Unsupported { .. }
                 | Content::PhoneOnly { .. }
                 | Content::Poll { .. }
+                | Content::Sticker {
+                    has_audio: true,
+                    ..
+                }
                 | Content::Interactive { .. }
                 | Content::DisappearingTimer { .. }
         ) {
@@ -10368,11 +10376,7 @@ impl Worker {
             } else if let Some(sticker) = sticker_of(&base) {
                 (
                     Box::new(sticker.clone()),
-                    if base.lottie_sticker_message.is_set() || sticker.is_lottie == Some(true) {
-                        "application/was".to_owned()
-                    } else {
-                        sticker.mimetype.clone().unwrap_or_default()
-                    },
+                    sticker_mime(&base, sticker).to_owned(),
                     None,
                 )
             } else {
@@ -10454,17 +10458,7 @@ impl Worker {
                 media.url = None;
                 return Some(Box::new(media.clone()));
             }
-            if let Some(media) = fresh_base.sticker_message.as_option_mut() {
-                media.direct_path = Some(direct);
-                media.url = None;
-                return Some(Box::new(media.clone()));
-            }
-            if let Some(media) = fresh_base
-                .lottie_sticker_message
-                .as_option_mut()
-                .and_then(|wrapper| wrapper.message.as_option_mut())
-                .and_then(|inner| inner.sticker_message.as_option_mut())
-            {
+            if let Some(media) = sticker_of_mut(&mut fresh_base) {
                 media.direct_path = Some(direct);
                 media.url = None;
                 return Some(Box::new(media.clone()));
@@ -12947,17 +12941,75 @@ fn live_location_newer(share: &Message, incoming: &Content) -> bool {
     }
 }
 
-/// A Lottie sticker's media lives in FutureProofMessage -> Message -> StickerMessage.
-/// Use the same extraction for both classification and downloads.
+/// Extracts the picture from regular, Lottie and audio stickers.
 fn sticker_of(base: &wa::Message) -> Option<&wa::message::StickerMessage> {
     base.sticker_message.as_option().or_else(|| {
-        base.lottie_sticker_message
-            .as_option()?
-            .message
-            .as_option()?
-            .sticker_message
-            .as_option()
+        [&base.lottie_sticker_message, &base.audio_sticker_message]
+            .into_iter()
+            .find_map(|wrapper| {
+                wrapper
+                    .as_option()?
+                    .message
+                    .as_option()?
+                    .sticker_message
+                    .as_option()
+            })
     })
+}
+
+/// Finds the same picture when replacing an expired download path.
+fn sticker_of_mut(base: &mut wa::Message) -> Option<&mut wa::message::StickerMessage> {
+    base.sticker_message.as_option_mut().or_else(|| {
+        [
+            &mut base.lottie_sticker_message,
+            &mut base.audio_sticker_message,
+        ]
+        .into_iter()
+        .find_map(|wrapper| {
+            wrapper
+                .as_option_mut()?
+                .message
+                .as_option_mut()?
+                .sticker_message
+                .as_option_mut()
+        })
+    })
+}
+
+fn sticker_mime<'a>(base: &wa::Message, sticker: &'a wa::message::StickerMessage) -> &'a str {
+    if base.lottie_sticker_message.is_set() || sticker.is_lottie == Some(true) {
+        "application/was"
+    } else {
+        sticker
+            .mimetype
+            .as_deref()
+            .filter(|mime| !mime.is_empty())
+            .unwrap_or("image/webp")
+    }
+}
+
+#[cfg(any(test, feature = "demo"))]
+fn audio_sticker_fixture(sticker: wa::message::StickerMessage) -> wa::Message {
+    let mut inner = wa::Message::default();
+    inner.sticker_message = MessageField::some(sticker);
+    let mut wrapper = wa::message::FutureProofMessage::default();
+    wrapper.message = MessageField::some(inner);
+    let mut message = wa::Message::default();
+    message.audio_sticker_message = MessageField::some(wrapper);
+    message
+}
+
+#[cfg(any(test, feature = "demo"))]
+pub(crate) fn demo_audio_sticker(size: u64) -> Content {
+    let mut sticker = wa::message::StickerMessage::default();
+    sticker.file_length = Some(size);
+    sticker.width = Some(256);
+    sticker.height = Some(256);
+    sticker.is_animated = Some(true);
+    sticker.audio = Some(wa::message::sticker_message::Audio::AudioMessage(
+        Box::default(),
+    ));
+    classify(&audio_sticker_fixture(sticker)).expect("the demo audio sticker is recognized")
 }
 
 /// Converts a protocol message to visible content, or `None` for internal
@@ -13073,21 +13125,13 @@ fn classify_base(base: &wa::Message) -> Option<Content> {
         });
     }
     if let Some(sticker) = sticker_of(base) {
-        let lottie = base.lottie_sticker_message.is_set()
-            || sticker.is_lottie.unwrap_or(false)
-            || sticker.mimetype.as_deref() == Some("application/was");
-        let mut attachment = media(
-            sticker.mimetype.as_ref(),
-            sticker.file_length,
-            sticker.width,
-            sticker.height,
-        );
-        if lottie {
-            attachment.mime = "application/was".to_owned();
-        }
+        let mime = sticker_mime(base, sticker);
+        let mut attachment = media(None, sticker.file_length, sticker.width, sticker.height);
+        attachment.mime = mime.to_owned();
         return Some(Content::Sticker {
             media: attachment,
-            animated: lottie || sticker.is_animated.unwrap_or(false),
+            animated: mime == "application/was" || sticker.is_animated.unwrap_or(false),
+            has_audio: base.audio_sticker_message.is_set() || sticker.audio.is_some(),
         });
     }
     if let Some(location) = base.location_message.as_option() {
@@ -13880,6 +13924,7 @@ async fn prepare_sticker(client: &Client, bytes: Vec<u8>) -> Result<Prepared, St
                 Some(height),
             ),
             animated,
+            has_audio: false,
         },
         thumbnail: None,
         bytes,
@@ -27218,6 +27263,7 @@ mod saved_download_tests {
         message.content = Content::Sticker {
             media: message.content.media().unwrap().clone(),
             animated: false,
+            has_audio: false,
         };
         worker.archive.insert_message(&message, None).unwrap();
         let key = (message.chat.clone(), message.id.clone());
@@ -27772,7 +27818,7 @@ mod gif_pagination_tests {
 }
 
 #[cfg(test)]
-mod lottie_sticker_tests {
+mod wrapped_sticker_tests {
     use super::*;
 
     #[test]
@@ -27790,7 +27836,7 @@ mod lottie_sticker_tests {
         let content = classify(&message).expect("recognized Lottie");
         assert!(matches!(
             content,
-            Content::Sticker { media, animated: true } if media.mime == "application/was"
+            Content::Sticker { media, animated: true, has_audio: false } if media.mime == "application/was"
         ));
         assert!(sticker_of(message.get_base_message()).is_some());
     }
@@ -27803,7 +27849,89 @@ mod lottie_sticker_tests {
         message.sticker_message = MessageField::some(sticker);
         assert!(matches!(
             classify(&message),
-            Some(Content::Sticker { media, animated: false }) if media.mime == "image/webp"
+            Some(Content::Sticker { media, animated: false, has_audio: false }) if media.mime == "image/webp"
         ));
+    }
+
+    #[test]
+    fn recognizes_audio_sticker_and_finds_its_picture_for_download_and_retry() {
+        let mut picture = wa::message::StickerMessage::default();
+        picture.is_animated = Some(true);
+        picture.direct_path = Some("/original".to_owned());
+        let raw = audio_sticker_fixture(picture).encode_to_vec();
+        let mut message = wa::Message::decode_from_slice(&raw).unwrap();
+
+        let content = classify(&message).expect("recognized audio sticker");
+        assert!(matches!(
+            &content,
+            Content::Sticker { media, animated: true, has_audio: true } if media.mime == "image/webp"
+        ));
+        assert!(!crate::app::can_select(&content));
+        assert_eq!(
+            sticker_of(message.get_base_message())
+                .unwrap()
+                .direct_path
+                .as_deref(),
+            Some("/original")
+        );
+        sticker_of_mut(&mut message).unwrap().direct_path = Some("/renewed".to_owned());
+        assert_eq!(
+            sticker_of(message.get_base_message())
+                .unwrap()
+                .direct_path
+                .as_deref(),
+            Some("/renewed")
+        );
+    }
+
+    #[test]
+    fn reclassifies_archived_audio_stickers_even_after_the_lottie_backfill() {
+        let (mut worker, _, _, _) = receipt_tests::worker();
+        let chat = "123@s.whatsapp.net";
+        let raw = audio_sticker_fixture(wa::message::StickerMessage::default()).encode_to_vec();
+        let mut message = crate::archive::tests::message(chat, "audio-sticker", 1, false);
+        message.content = Content::Unsupported {
+            what: "message".into(),
+        };
+        worker.archive.set_meta("lottie_stickers", "1").unwrap();
+        worker.archive.insert_message(&message, Some(&raw)).unwrap();
+        message.id = "edited".to_owned();
+        message.edited = true;
+        worker.archive.insert_message(&message, Some(&raw)).unwrap();
+
+        worker.backfill_wrapped_stickers();
+        assert!(matches!(
+            worker
+                .archive
+                .message(chat, "audio-sticker")
+                .unwrap()
+                .unwrap()
+                .content,
+            Content::Sticker {
+                has_audio: true,
+                ..
+            }
+        ));
+        assert_eq!(
+            worker
+                .archive
+                .raw(chat, "audio-sticker")
+                .unwrap()
+                .as_deref(),
+            Some(raw.as_slice())
+        );
+        assert!(matches!(
+            worker
+                .archive
+                .message(chat, "edited")
+                .unwrap()
+                .unwrap()
+                .content,
+            Content::Unsupported { .. }
+        ));
+        assert_eq!(
+            worker.archive.meta("wrapped_stickers").unwrap().as_deref(),
+            Some("1")
+        );
     }
 }

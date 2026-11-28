@@ -8306,7 +8306,9 @@ fn content(
                 )
             }
         }
-        Content::Sticker { media, animated } => {
+        Content::Sticker {
+            media, animated, ..
+        } => {
             picture(ui, view, message, media, width, Some(*animated), actions);
             None
         }
@@ -13551,6 +13553,7 @@ mod reaction_tests {
             row(Content::Sticker {
                 media: media("image/webp", path, Idle),
                 animated: false,
+                has_audio: false,
             }),
         ]
     }

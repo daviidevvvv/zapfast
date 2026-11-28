@@ -825,6 +825,9 @@ pub enum Content {
     Sticker {
         media: Media,
         animated: bool,
+        /// Audio stickers currently display their picture in the conversation.
+        #[serde(default)]
+        has_audio: bool,
     },
     /// A WhatsApp sticker pack shared in a chat. Its stickers download when
     /// someone opens it.
@@ -4410,6 +4413,7 @@ mod tests {
                 Content::Sticker {
                     media: media(),
                     animated: false,
+                    has_audio: false,
                 },
             ),
             row(
