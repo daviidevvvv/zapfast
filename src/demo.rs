@@ -14629,6 +14629,104 @@ mod tests {
     }
 
     #[test]
+    fn composer_menu_pastes_selected_text_or_stages_a_picture() {
+        for picture in [false, true] {
+            let mut app = app();
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            app.attach(&ctx);
+            if !picture {
+                app.composer = "Hi café!".into();
+            }
+            app.focus_composer = true;
+            render(&mut app, &ctx);
+            let id = egui::Id::new("composer-text");
+            if picture {
+                ctx.data_mut(|data| {
+                    data.insert_temp(
+                        egui::Id::new("fixture-clipboard-image"),
+                        (2_usize, 2_usize, vec![200_u8; 16]),
+                    );
+                });
+                frame_sized(
+                    &mut app,
+                    &ctx,
+                    780.0,
+                    vec![key(egui::Key::F10, egui::Modifiers::SHIFT)],
+                );
+            } else {
+                let mut state = egui::TextEdit::load_state(&ctx, id).unwrap();
+                state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(3),
+                        egui::text::CCursor::new(7),
+                    )));
+                egui::TextEdit::store_state(&ctx, id, state);
+                let at = ctx.read_response(id).unwrap().rect.center();
+                let secondary = |pressed| egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Secondary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                frame_sized(
+                    &mut app,
+                    &ctx,
+                    780.0,
+                    vec![egui::Event::PointerMoved(at), secondary(true)],
+                );
+                frame_sized(&mut app, &ctx, 780.0, vec![secondary(false)]);
+            }
+            let nodes = accessible_nodes(&mut app, &ctx, vec![]);
+            let paste = nodes
+                .iter()
+                .find(|(label, _, _)| label == "Paste")
+                .expect("Paste menu item")
+                .2;
+            let activation = if picture {
+                key(egui::Key::Enter, egui::Modifiers::NONE)
+            } else {
+                frame_sized(
+                    &mut app,
+                    &ctx,
+                    780.0,
+                    vec![egui::Event::PointerMoved(paste)],
+                );
+                frame_sized(&mut app, &ctx, 780.0, vec![primary(paste, true)]);
+                primary(paste, false)
+            };
+            let output = frame_sized_output(&mut app, &ctx, 780.0, vec![activation]);
+            let native_paste = output.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .contains(&egui::ViewportCommand::RequestPaste);
+            assert!(!egui::Popup::is_any_open(&ctx));
+            assert_eq!(ctx.memory(|memory| memory.focused()), Some(id));
+            if picture {
+                assert!(!native_paste);
+                assert!(matches!(
+                    app.pending.as_slice(),
+                    [crate::app::Staged {
+                        item: crate::app::Pending::Picture {
+                            width: 2,
+                            height: 2,
+                            ..
+                        },
+                        ..
+                    }]
+                ));
+                assert!(app.composer.is_empty());
+            } else {
+                assert!(native_paste);
+                // eframe delivers the native clipboard text on the following frame.
+                frame_sized(&mut app, &ctx, 780.0, vec![egui::Event::Paste("👋".into())]);
+                assert_eq!(app.composer, "Hi 👋!");
+                assert!(app.pending.is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn composer_format_menu_preserves_selection_for_mouse_and_keyboard() {
         for keyboard in [false, true] {
             let mut app = app();
@@ -21606,6 +21704,15 @@ mod tests {
         height: f32,
         events: Vec<egui::Event>,
     ) -> Vec<egui::epaint::ClippedShape> {
+        frame_sized_output(app, ctx, height, events).shapes
+    }
+
+    fn frame_sized_output(
+        app: &mut App,
+        ctx: &egui::Context,
+        height: f32,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
         let mut output = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -21622,7 +21729,7 @@ mod tests {
             },
         );
         output.textures_delta.clear();
-        output.shapes
+        output
     }
 
     fn tab() -> Vec<egui::Event> {

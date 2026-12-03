@@ -9140,6 +9140,25 @@ impl App {
                     self.refocus_composer(ctx);
                 }
             }
+            Action::PasteComposer { chat } => {
+                if self.chat_view()
+                    && self
+                        .current_chat()
+                        .is_some_and(|open| open.id == chat && open.can_send())
+                    && !self.blocklist.contains(&chat)
+                {
+                    if let Ok(contents) = self.clipboard_reader.attachment(ctx) {
+                        self.stage_clipboard(ctx, contents);
+                    } else {
+                        self.focus_composer = true;
+                        ctx.memory_mut(|memory| {
+                            memory.request_focus(egui::Id::new("composer-text"))
+                        });
+                        // Let the text edit handle selection replacement and undo as for Ctrl+V.
+                        ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                    }
+                }
+            }
             Action::FormatComposer { format, start, end } => {
                 self.format_composer(ctx, format, start, end);
             }
@@ -12044,32 +12063,10 @@ impl App {
                 .iter()
                 .any(|event| matches!(event, egui::Event::Paste(_)))
         });
-        // Tests inject fixtures and must never read the system clipboard.
         let clipboard = self.clipboard_reader.clone();
         self.take_clipboard_paste(ctx, || {
-            let contents = if cfg!(test) {
-                clipboard_contents(
-                    || {
-                        ctx.data_mut(|data| {
-                            data.remove_temp::<Vec<PathBuf>>(egui::Id::new(
-                                "fixture-clipboard-files",
-                            ))
-                        })
-                        .ok_or_else(|| "no fixture files".to_owned())
-                    },
-                    || {
-                        ctx.data_mut(|data| {
-                            data.remove_temp::<(usize, usize, Vec<u8>)>(egui::Id::new(
-                                "fixture-clipboard-image",
-                            ))
-                        })
-                        .ok_or_else(|| "no fixture picture".to_owned())
-                    },
-                )
-            } else {
-                clipboard_contents(|| clipboard.files(), || clipboard.image())
-            };
-            contents
+            clipboard
+                .attachment(ctx)
                 .inspect_err(|why| {
                     if !text {
                         // Only the reason: never the paths or the pixels.
@@ -12449,6 +12446,29 @@ struct ClipboardReader {
 }
 
 impl ClipboardReader {
+    fn attachment(&self, ctx: &egui::Context) -> Result<ClipboardPaste, String> {
+        // Tests inject fixtures and must never read the system clipboard.
+        if cfg!(test) {
+            return clipboard_contents(
+                || {
+                    ctx.data_mut(|data| {
+                        data.remove_temp::<Vec<PathBuf>>(egui::Id::new("fixture-clipboard-files"))
+                    })
+                    .ok_or_else(|| "no fixture files".to_owned())
+                },
+                || {
+                    ctx.data_mut(|data| {
+                        data.remove_temp::<(usize, usize, Vec<u8>)>(egui::Id::new(
+                            "fixture-clipboard-image",
+                        ))
+                    })
+                    .ok_or_else(|| "no fixture picture".to_owned())
+                },
+            );
+        }
+        clipboard_contents(|| self.files(), || self.image())
+    }
+
     fn files(&self) -> Result<Vec<PathBuf>, String> {
         #[cfg(target_os = "linux")]
         if let Some(clipboard) = &self.wayland {

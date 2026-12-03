@@ -3151,6 +3151,10 @@ pub enum Action {
     /// Searches GIFs or lists trending results for an empty query.
     SearchGifs(String),
     MoreGifs,
+    /// Pastes into the composer that opened the context menu.
+    PasteComposer {
+        chat: ChatId,
+    },
     /// Wraps the selected character range in WhatsApp markup.
     FormatComposer {
         format: ComposerFormat,

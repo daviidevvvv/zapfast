@@ -1997,6 +1997,15 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
                                     use crate::model::ComposerFormat;
                                     let range = output.state.cursor.char_range().map(|range| range.as_sorted_char_range());
                                     let selected = range.as_ref().is_some_and(|range| !range.is_empty());
+                                    let paste = ui.button(crate::i18n::gettext(app.locale, "Paste"));
+                                    if !selected && ui.is_visible() {
+                                        first_item = Some(paste.id);
+                                    }
+                                    if paste.clicked() {
+                                        app.actions.push(Action::PasteComposer { chat: chat.id.clone() });
+                                        ui.close();
+                                    }
+                                    ui.separator();
                                     ui.add_enabled_ui(selected, |ui| {
                                         for (format, label) in [
                                             (ComposerFormat::Bold, crate::i18n::gettext(app.locale, "Bold")),
@@ -2005,7 +2014,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
                                             (ComposerFormat::Monospace, crate::i18n::gettext(app.locale, "Monospace")),
                                         ] {
                                             let button = ui.button(label);
-                                            if format == ComposerFormat::Bold && ui.is_visible() {
+                                            if selected && format == ComposerFormat::Bold && ui.is_visible() {
                                                 first_item = Some(button.id);
                                             }
                                             if button.clicked() {
