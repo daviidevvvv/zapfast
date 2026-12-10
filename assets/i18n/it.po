@@ -663,9 +663,6 @@ msgstr ""
 msgid "Monospace"
 msgstr ""
 
-msgid "Paste"
-msgstr "Incolla"
-
 #: src/ui/conversation.rs:2112
 msgid ""
 "Enter sends · Shift+Enter for a new line · *bold* _italic_ ~strike~ · Ctrl+V "

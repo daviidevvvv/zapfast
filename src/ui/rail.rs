@@ -1,7 +1,8 @@
 //! The navigation rail on the left of the chat list, as WhatsApp's desktop
-//! clients have it: Chats and Calls at the top; Starred, Archived and Locked
-//! chats (while there are any), Settings and our own avatar (the account
-//! switcher) at the bottom. While the chat list is hidden, the chats'
+//! clients have it: Chats, Calls, Updates and Communities at the top;
+//! Starred, Archived and Locked chats (while there are any), Settings and our
+//! own avatar (the account switcher) at the bottom. While the chat list is
+//! hidden, the chats'
 //! avatars fill the rail between the two, so every chat is still one click
 //! away. Beside the list they would only repeat it.
 
@@ -17,8 +18,7 @@ use super::widgets;
 
 /// Width of the rail, on every platform.
 pub const WIDTH: f32 = 52.0;
-/// Height of one destination at the top: the list header's title and
-/// search field sit level with Chats and Calls.
+/// Height of the cell that holds the button bringing the chat list back.
 const CELL: f32 = 48.0;
 /// The lit square behind a destination's icon.
 const PLATE: f32 = 36.0;
@@ -26,8 +26,9 @@ const PLATE: f32 = 36.0;
 const ICON: f32 = 20.0;
 /// Our avatar at the foot of the rail.
 const AVATAR: f32 = 32.0;
-/// Space above the first destination, as the list header's own margin, and
-/// between the bottom group's plates, the avatar and the window's edge.
+/// Room around every plate: above the first, between each and the next, below
+/// the avatar, and beside each (the rail is a plate and twice this wide), so a
+/// plate sits as far from the window's top and bottom as from its side.
 const GAP: f32 = 8.0;
 /// The least height the chats' avatars take. If the rail cannot fit this
 /// and both groups, the whole rail scrolls below the window buttons.
@@ -40,12 +41,12 @@ const LIGHTS_CLEARANCE: f32 = theme::TOP_BAR_HEIGHT / 2.0 + 12.0;
 
 /// Where the rail was laid out, for layout tests.
 pub(crate) fn rect_id() -> egui::Id {
-    egui::Id::new("nav-rail")
+    egui::Id::unique("nav-rail")
 }
 
 /// Stable id of a destination's button, for tests and the demo.
 pub fn destination_id(destination: Destination) -> egui::Id {
-    egui::Id::new(("nav-rail-destination", destination as u8))
+    egui::Id::unique(("nav-rail-destination", destination as u8))
 }
 
 /// How far the macOS traffic lights reach past the rail: what a header
@@ -64,6 +65,10 @@ pub fn lights_overhang(ctx: &egui::Context) -> f32 {
 pub enum Destination {
     Chats,
     Calls,
+    Updates,
+    Communities,
+    /// The unread chats of every account, with a second account linked.
+    AllUnread,
     Starred,
     Archived,
     Locked,
@@ -73,11 +78,15 @@ pub enum Destination {
 impl Destination {
     /// Whether the window shows this destination now: its icon is lit.
     pub fn lit(self, app: &App) -> bool {
-        let chats = app.page == Page::Chats && !app.show_starred;
+        let every = app.page == Page::Chats && app.show_all_unread;
+        let chats = app.page == Page::Chats && !app.show_starred && !every;
         match self {
             Self::Chats => chats && !app.show_archived && !app.locked_folder_open(),
             Self::Calls => app.page == Page::Calls,
-            Self::Starred => app.page == Page::Chats && app.show_starred,
+            Self::Updates => app.page == Page::Updates,
+            Self::Communities => app.page == Page::Communities,
+            Self::AllUnread => every,
+            Self::Starred => app.page == Page::Chats && app.show_starred && !every,
             Self::Archived => chats && app.show_archived,
             Self::Locked => chats && app.locked_folder_open(),
             Self::Settings => matches!(app.page, Page::Settings | Page::Wallpaper),
@@ -88,6 +97,7 @@ impl Destination {
     /// archived and Locked while chats are locked, as their chips used to.
     pub fn offered(self, app: &App) -> bool {
         match self {
+            Self::AllUnread => app.offers_all_unread(),
             Self::Archived => app.archived_count() > 0 || app.show_archived,
             Self::Locked => app.locked_count() > 0 || app.locked_folder_open(),
             _ => true,
@@ -98,6 +108,11 @@ impl Destination {
     /// a toggle but Settings, whose button closes it again as Escape does.
     pub fn actions(self, app: &App) -> Vec<Action> {
         let mut actions = Vec::new();
+        // Every other destination but Settings leaves every account's
+        // unread chats, which are not a toggle either.
+        if app.show_all_unread && !matches!(self, Self::AllUnread | Self::Settings) {
+            actions.push(Action::ShowAllUnread(false));
+        }
         let to_chats = |actions: &mut Vec<Action>| {
             if app.page != Page::Chats {
                 actions.push(Action::Open(Page::Chats));
@@ -119,6 +134,21 @@ impl Destination {
             Self::Calls => {
                 if app.page != Page::Calls {
                     actions.push(Action::Open(Page::Calls));
+                }
+            }
+            Self::Updates => {
+                if app.page != Page::Updates {
+                    actions.push(Action::Open(Page::Updates));
+                }
+            }
+            Self::Communities => {
+                if app.page != Page::Communities {
+                    actions.push(Action::Open(Page::Communities));
+                }
+            }
+            Self::AllUnread => {
+                if !self.lit(app) {
+                    actions.push(Action::ShowAllUnread(true));
                 }
             }
             Self::Starred => {
@@ -184,6 +214,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, hidden: bool) {
             ui.add_space(GAP);
         }
         let bottom: Vec<Destination> = [
+            Destination::AllUnread,
             Destination::Starred,
             Destination::Archived,
             Destination::Locked,
@@ -193,58 +224,76 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, hidden: bool) {
         .filter(|destination| destination.offered(app))
         .collect();
         let foot = bottom.len() as f32 * (PLATE + GAP) + GAP + AVATAR + GAP;
-        let minimum = 2.0 * CELL
+        let top = [
+            Destination::Chats,
+            Destination::Calls,
+            Destination::Updates,
+            Destination::Communities,
+        ];
+        let minimum = top.len() as f32 * PLATE
+            + (top.len() - 1) as f32 * GAP
             + foot
             + if hidden {
                 CELL + GAP + MIN_AVATARS
             } else {
                 0.0
             };
+        // Only a window too short for the rail scrolls it. One that fits
+        // holds it still, so a touchpad over it cannot nudge the top plate
+        // under the edge.
+        let fits = ui.available_height() >= minimum;
         let height = ui.available_height().max(minimum);
-        egui::ScrollArea::vertical()
+        let mut area = egui::ScrollArea::vertical()
             .id_salt("navigation-rail")
             .auto_shrink([false, false])
             .min_scrolled_height(0.0)
-            .show(ui, |ui| {
-                // Keep the usual spacing in a tall window. In a short one
-                // the content keeps its minimum height and scrolls instead
-                // of leaving the bottom buttons beyond the window.
-                ui.set_height(height);
-                for destination in [Destination::Chats, Destination::Calls] {
-                    destination_button(app, ui, &palette, destination, CELL);
-                }
-                if hidden {
-                    // A cell of its own under Calls: nothing above it moves
-                    // when the list comes and goes.
-                    show_list_button(app, ui, &palette);
-                    ui.add_space(GAP / 2.0);
-                    let line = Rect::from_center_size(
-                        ui.cursor().min + vec2(width / 2.0, 0.0),
-                        vec2(DIVIDER, 1.0),
-                    );
-                    ui.painter().rect_filled(line, 0.0, palette.outline);
-                    ui.add_space(GAP / 2.0);
-                    let middle = (ui.available_height() - foot).max(MIN_AVATARS);
-                    ui.allocate_ui_with_layout(
-                        vec2(width, middle),
-                        egui::Layout::top_down(egui::Align::Center),
-                        |ui| {
-                            ui.spacing_mut().item_spacing.y = row_gap;
-                            super::chats::compact_list(app, ui);
-                        },
-                    );
-                }
-                let rest = (ui.available_height() - foot).max(0.0);
-                ui.add_space(rest);
-                for destination in bottom {
+            .vscroll(!fits);
+        if fits {
+            area = area.vertical_scroll_offset(0.0);
+        }
+        area.show(ui, |ui| {
+            // Keep the usual spacing in a tall window. In a short one
+            // the content keeps its minimum height and scrolls instead
+            // of leaving the bottom buttons beyond the window.
+            ui.set_height(height);
+            for (index, destination) in top.into_iter().enumerate() {
+                if index > 0 {
                     ui.add_space(GAP);
-                    destination_button(app, ui, &palette, destination, PLATE);
                 }
+                destination_button(app, ui, &palette, destination, PLATE);
+            }
+            if hidden {
+                // A cell of its own under the top buttons: nothing above it moves
+                // when the list comes and goes.
+                show_list_button(app, ui, &palette);
+                ui.add_space(GAP / 2.0);
+                let line = Rect::from_center_size(
+                    ui.cursor().min + vec2(width / 2.0, 0.0),
+                    vec2(DIVIDER, 1.0),
+                );
+                ui.painter().rect_filled(line, 0.0, palette.outline);
+                ui.add_space(GAP / 2.0);
+                let middle = (ui.available_height() - foot).max(MIN_AVATARS);
+                ui.allocate_ui_with_layout(
+                    vec2(width, middle),
+                    egui::Layout::top_down(egui::Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.y = row_gap;
+                        super::chats::compact_list(app, ui);
+                    },
+                );
+            }
+            let rest = (ui.available_height() - foot).max(0.0);
+            ui.add_space(rest);
+            for destination in bottom {
                 ui.add_space(GAP);
-                ui.vertical_centered(|ui| {
-                    super::accounts::avatar_button(app, ui, AVATAR).tab_stop(Stop::Profile);
-                });
+                destination_button(app, ui, &palette, destination, PLATE);
+            }
+            ui.add_space(GAP);
+            ui.vertical_centered(|ui| {
+                super::accounts::avatar_button(app, ui, AVATAR).tab_stop(Stop::Profile);
             });
+        });
     });
     let rect = response.response.rect;
     ui.ctx().data_mut(|data| data.insert_temp(rect_id(), rect));
@@ -267,7 +316,10 @@ fn show_list_button(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
                 18.0,
                 palette.secondary,
                 palette.text,
-                &super::keys::label("Show the chat list (Ctrl+B)"),
+                &super::keys::label(&crate::i18n::gettext(
+                    app.locale,
+                    "Show the chat list (Ctrl+B)",
+                )),
             )
             .tab_stop(Stop::Sidebar)
             .clicked()
@@ -309,6 +361,40 @@ fn destination_button(
                 super::keys::label("Ctrl+Shift+2")
             ),
         ),
+        Destination::Updates => (
+            Icon::CircleDashed,
+            Stop::Updates,
+            format!(
+                "{} ({})",
+                gettext(app.locale, "Updates"),
+                super::keys::label("Ctrl+Shift+3")
+            ),
+        ),
+        Destination::Communities => {
+            badge = app
+                .communities
+                .iter()
+                .map(|c| app.community_unread(c))
+                .sum::<usize>() as u32;
+            (
+                Icon::Users,
+                Stop::Communities,
+                format!(
+                    "{} ({})",
+                    gettext(app.locale, "Communities"),
+                    super::keys::label("Ctrl+Shift+4")
+                ),
+            )
+        }
+        Destination::AllUnread => {
+            // As the app icon counts them: a muted number's chats stay out.
+            badge = app.unread_chat_count_everywhere();
+            (
+                Icon::Inbox,
+                Stop::AllUnread,
+                gettext(app.locale, "Unread in every account").into_owned(),
+            )
+        }
         Destination::Starred => (
             Icon::Star,
             Stop::Starred,
@@ -329,15 +415,14 @@ fn destination_button(
             gettext(app.locale, "Locked").into_owned(),
         ),
         // Same as before the rail: the label says what the click does now.
-        Destination::Settings => (
-            Icon::Settings,
-            Stop::Settings,
-            super::keys::label(if lit {
-                "Close settings (Ctrl+,)"
+        Destination::Settings => {
+            let text = if lit {
+                crate::i18n::gettext(app.locale, "Close settings (Ctrl+,)")
             } else {
-                "Settings (Ctrl+,)"
-            }),
-        ),
+                crate::i18n::gettext(app.locale, "Settings (Ctrl+,)")
+            };
+            (Icon::Settings, Stop::Settings, super::keys::label(&text))
+        }
     };
     let (cell, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     let plate = Rect::from_center_size(cell.center(), Vec2::splat(PLATE));
@@ -351,12 +436,7 @@ fn destination_button(
         label.clone()
     };
     response.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::WidgetType::SelectableLabel,
-            ui.is_enabled(),
-            lit,
-            spoken.as_str(),
-        )
+        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), lit, spoken.as_str())
     });
     if ui.is_rect_visible(plate) {
         let hovered = response.hovered() || response.has_focus();
@@ -415,6 +495,9 @@ mod tests {
             [
                 Destination::Chats,
                 Destination::Calls,
+                Destination::Updates,
+                Destination::Communities,
+                Destination::AllUnread,
                 Destination::Starred,
                 Destination::Archived,
                 Destination::Locked,
@@ -458,6 +541,46 @@ mod tests {
         assert!(matches!(
             Destination::Chats.actions(&app).as_slice(),
             [Action::ToggleStarred]
+        ));
+    }
+
+    /// Every account's unread chats are offered once a second account is
+    /// linked, lit alone while shown, and left through any other
+    /// destination but Settings.
+    #[test]
+    fn every_accounts_unread_needs_a_second_account() {
+        let (root, mut app) = app();
+        assert!(!Destination::AllUnread.offered(&app));
+        let mut second = crate::account::Account::detached(
+            &crate::paths::AppDirs::under(root.path()),
+            crate::model::AccountId::parse("2").unwrap(),
+            crate::settings::AccountSettings::default(),
+        )
+        .unwrap()
+        .0;
+        second.link = crate::backend::LinkStatus::Connected;
+        app.accounts[0].link = crate::backend::LinkStatus::Connected;
+        app.accounts.push(second);
+        assert!(Destination::AllUnread.offered(&app));
+        assert!(matches!(
+            Destination::AllUnread.actions(&app).as_slice(),
+            [Action::ShowAllUnread(true)]
+        ));
+        app.show_all_unread = true;
+        assert!(Destination::AllUnread.lit(&app));
+        assert!(!Destination::Chats.lit(&app));
+        assert!(Destination::AllUnread.actions(&app).is_empty());
+        assert!(matches!(
+            Destination::Chats.actions(&app).as_slice(),
+            [Action::ShowAllUnread(false)]
+        ));
+        assert!(matches!(
+            Destination::Calls.actions(&app).as_slice(),
+            [Action::ShowAllUnread(false), Action::Open(Page::Calls)]
+        ));
+        assert!(matches!(
+            Destination::Settings.actions(&app).as_slice(),
+            [Action::ToggleSettings]
         ));
     }
 

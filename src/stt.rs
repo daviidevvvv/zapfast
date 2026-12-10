@@ -859,6 +859,7 @@ fn build_http_client(
     proxy: Option<&reqwest::Proxy>,
     timeout_secs: u64,
 ) -> Result<reqwest::blocking::Client, String> {
+    crate::proxy::https_ready();
     let mut builder = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
         .user_agent("zapfast-stt/1.0");
@@ -1966,21 +1967,25 @@ pub fn ui_settings_keys_block(
     ui.separator();
 
     let count = stt.cache_count();
-    ui.horizontal_wrapped(|ui| {
-        ui.label(
-            RichText::new(format!(
-                "Trascrizioni in cache: {count} / {CACHE_MAX_ENTRIES} (TTL 90 gg)"
-            ))
-            .font(theme::regular(13.0))
-            .color(palette.secondary),
-        );
-        ui.add_space(8.0);
+    let cache_text = format!("Trascrizioni in cache: {count} / {CACHE_MAX_ENTRIES} (TTL 90 gg)");
+    let mut draw_clear = |ui: &mut Ui| {
         ui.add_enabled_ui(count > 0, |ui| {
             if theme::soft_button(ui, palette, Some(Icon::X), "Svuota cache", false).clicked() {
                 actions.push(Action::ClearSttCache);
             }
         });
-    });
+    };
+    if ui.available_width() >= 420.0 {
+        ui.horizontal(|ui| {
+            theme::paragraph(ui, cache_text, theme::regular(13.0), palette.secondary);
+            ui.add_space(8.0);
+            draw_clear(ui);
+        });
+    } else {
+        theme::paragraph(ui, cache_text, theme::regular(13.0), palette.secondary);
+        ui.add_space(4.0);
+        draw_clear(ui);
+    }
 }
 
 struct KeyEditorSpec<'a> {
@@ -2016,16 +2021,17 @@ fn key_editor_row(
         return;
     };
 
-    ui.label(
-        RichText::new(spec.title)
-            .font(theme::medium(13.5))
-            .color(palette.text),
-    );
+    theme::paragraph(ui, spec.title, theme::medium(13.5), palette.text);
 
-    ui.horizontal(|ui| {
-        let input_width = (ui.available_width() - 250.0).max(160.0);
+    ui.horizontal_wrapped(|ui| {
+        let avail = ui.available_width();
+        let input_width = if avail >= 420.0 {
+            (avail - 250.0).max(160.0)
+        } else {
+            (avail - 16.0).clamp(80.0, 260.0)
+        };
         let edit = egui::TextEdit::singleline(draft)
-            .id(Id::new(("stt-key-input", spec.kind as u8)))
+            .id(Id::unique(("stt-key-input", spec.kind as u8)))
             .password(!*reveal)
             .hint_text(spec.hint)
             .desired_width(input_width);
@@ -2072,26 +2078,19 @@ fn key_editor_row(
         KeyTestState::Testing => {
             ui.horizontal(|ui| {
                 theme::spinner(ui, 13.0, palette.accent);
-                ui.label(
-                    RichText::new("Verifica chiave in corso…")
-                        .font(theme::regular(12.0))
-                        .color(palette.secondary),
+                theme::paragraph(
+                    ui,
+                    "Verifica chiave in corso…",
+                    theme::regular(12.0),
+                    palette.secondary,
                 );
             });
         }
         KeyTestState::Ok(msg) => {
-            ui.label(
-                RichText::new(msg)
-                    .font(theme::regular(12.0))
-                    .color(palette.accent),
-            );
+            theme::paragraph(ui, msg, theme::regular(12.0), palette.accent);
         }
         KeyTestState::Err(err) => {
-            ui.label(
-                RichText::new(err)
-                    .font(theme::regular(12.0))
-                    .color(palette.danger),
-            );
+            theme::paragraph(ui, err, theme::regular(12.0), palette.danger);
         }
     }
 }

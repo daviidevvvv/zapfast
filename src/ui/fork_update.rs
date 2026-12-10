@@ -172,7 +172,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     };
 
     egui::Window::new(title)
-        .id(egui::Id::new("zapfast-fork-update"))
+        .id(egui::Id::unique("zapfast-fork-update"))
         .title_bar(false)
         .resizable(false)
         .auto_sized()
