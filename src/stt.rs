@@ -30,12 +30,15 @@ pub const AUTO_GOOGLE_MODEL: &str = "auto";
 pub const NO_SPEECH_TEXT: &str = "(Nessun parlato rilevato)";
 
 pub const GOOGLE_MODELS: &[&str] = &[
+    "gemini-transcribe-1",
     "gemini-3.5-transcribe",
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
     "gemini-4-hydrogen",
 ];
 
+const MAX_GOOGLE_MODELS: usize = 16;
+const MAX_GOOGLE_CATALOG_PAGES: usize = 10;
 const MAX_GROQ_UPLOAD_BYTES: usize = 25 * 1024 * 1024;
 const MAX_GOOGLE_INLINE_BYTES: usize = 14 * 1024 * 1024;
 const API_CONCURRENCY: usize = 2;
@@ -133,6 +136,7 @@ pub struct SttConfig {
     pub language: String,
     pub model: String,
     pub google_model: String,
+    pub google_models: Vec<String>,
     pub debug: bool,
     pub proxy: Option<reqwest::Proxy>,
 }
@@ -157,41 +161,73 @@ impl SttConfig {
                 model.to_owned()
             },
             google_model,
+            google_models: configured_google_models(&settings.stt_google_models),
             debug: settings.stt_debug,
             proxy: crate::proxy::reqwest_proxy(),
         }
     }
 }
 
+/// Accept a model ID (or the resource name returned by Google), not a URL.
+pub fn parse_google_model(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let model = raw.strip_prefix("models/").unwrap_or(raw);
+    if model.is_empty()
+        || model.len() > 128
+        || !model.starts_with("gemini-")
+        || !model
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.' | b'_'))
+        || model
+            .split('-')
+            .any(|part| matches!(part, "live" | "tts" | "image" | "embedding"))
+    {
+        return None;
+    }
+    Some(model.to_owned())
+}
+
 pub fn normalize_google_model(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(AUTO_GOOGLE_MODEL) {
-        AUTO_GOOGLE_MODEL.to_owned()
+    parse_google_model(raw).unwrap_or_else(|| AUTO_GOOGLE_MODEL.to_owned())
+}
+
+pub fn default_google_models() -> Vec<String> {
+    GOOGLE_MODELS.iter().map(|model| (*model).to_owned()).collect()
+}
+
+/// Preserve the user's order, removing duplicates and unsupported ID shapes.
+pub fn configured_google_models(configured: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let models: Vec<_> = configured
+        .iter()
+        .filter_map(|model| parse_google_model(model))
+        .filter(|model| seen.insert(model.clone()))
+        .take(MAX_GOOGLE_MODELS)
+        .collect();
+    if models.is_empty() {
+        default_google_models()
     } else {
-        trimmed.to_owned()
+        models
     }
 }
 
-/// Returns the ordered list of Google Gemini models to try for STT.
-/// When a specific preferred model is selected, it is tried first while
-/// preserving all remaining models in `GOOGLE_MODELS` as automatic fallbacks.
-pub fn google_model_order(preferred: &str) -> Vec<String> {
+pub fn is_dedicated_google_transcribe(model: &str) -> bool {
+    model.starts_with("gemini-transcribe-") || model.split('-').any(|part| part == "transcribe")
+}
+
+/// A selected primary takes precedence over the configured fallback order.
+pub fn google_model_order(preferred: &str, configured: &[String]) -> Vec<String> {
     let normalized = normalize_google_model(preferred);
-    let mut order = Vec::with_capacity(GOOGLE_MODELS.len() + 1);
+    let mut order = configured_google_models(configured);
     if normalized != AUTO_GOOGLE_MODEL {
-        order.push(normalized.clone());
-    }
-    for &model in GOOGLE_MODELS {
-        if model != normalized {
-            order.push(model.to_owned());
-        }
+        order.retain(|model| model != &normalized);
+        order.insert(0, normalized);
     }
     order
 }
 
-/// Formats the active Gemini fallback ladder for display in Settings.
-pub fn format_google_ladder(preferred: &str) -> String {
-    google_model_order(preferred)
+pub fn format_google_ladder(preferred: &str, configured: &[String]) -> String {
+    google_model_order(preferred, configured)
         .into_iter()
         .enumerate()
         .map(|(index, model)| format!("{}. {model}", index + 1))
@@ -256,6 +292,9 @@ enum SttEvent {
     KeyTested {
         kind: KeyKind,
         result: Result<String, String>,
+    },
+    GoogleCatalog {
+        result: Result<Vec<String>, String>,
     },
 }
 
@@ -397,6 +436,8 @@ pub struct SttEngine {
     last_copied: Option<(MsgKey, Instant)>,
     pub groq_test: KeyTestState,
     pub google_test: KeyTestState,
+    google_catalog: Vec<String>,
+    google_model_draft: String,
     pub settings_draft: PendingKeyEdit,
     tx: Sender<SttEvent>,
     rx: Receiver<SttEvent>,
@@ -417,6 +458,8 @@ impl SttEngine {
             last_copied: None,
             groq_test: KeyTestState::Idle,
             google_test: KeyTestState::Idle,
+            google_catalog: Vec::new(),
+            google_model_draft: String::new(),
             settings_draft: PendingKeyEdit::default(),
             tx,
             rx,
@@ -652,11 +695,16 @@ impl SttEngine {
         let waker = self.waker.clone();
         let builder = thread::Builder::new().name("stt-key-test".to_owned());
         let _ = builder.spawn(move || {
-            let result = match kind {
-                KeyKind::Groq => verify_groq_key(&trimmed, &config.model, config.proxy.as_ref()),
-                KeyKind::Google => verify_google_key(&trimmed, config.proxy.as_ref()),
+            let event = match kind {
+                KeyKind::Groq => SttEvent::KeyTested {
+                    kind,
+                    result: verify_groq_key(&trimmed, &config.model, config.proxy.as_ref()),
+                },
+                KeyKind::Google => SttEvent::GoogleCatalog {
+                    result: fetch_google_catalog(&trimmed, config.proxy.as_ref()),
+                },
             };
-            let _ = tx.send(SttEvent::KeyTested { kind, result });
+            let _ = tx.send(event);
             waker.wake();
         });
     }
@@ -695,6 +743,19 @@ impl SttEngine {
                         KeyKind::Google => self.google_test = state,
                     }
                 }
+                SttEvent::GoogleCatalog { result } => match result {
+                    Ok(models) => {
+                        self.google_test = KeyTestState::Ok(format!(
+                            "Chiave valida · {} modelli candidati",
+                            models.len()
+                        ));
+                        self.google_catalog = models;
+                    }
+                    Err(error) => {
+                        self.google_catalog.clear();
+                        self.google_test = KeyTestState::Err(error);
+                    }
+                },
             }
         }
         if cache_dirty {
@@ -1071,7 +1132,7 @@ fn transcribe_google_with_base_url(
     }
 
     let encoded_audio = BASE64_STANDARD.encode(bytes);
-    let models = google_model_order(&config.google_model);
+    let models = google_model_order(&config.google_model, &config.google_models);
     let clean_base = base_url.trim_end_matches('/');
     let mut last_err = ApiError::fatal("Nessun modello Google Gemini disponibile.");
     let mut last_empty_model: Option<String> = None;
@@ -1249,27 +1310,73 @@ fn verify_groq_key(
     }
 }
 
-fn verify_google_key(api_key: &str, proxy: Option<&reqwest::Proxy>) -> Result<String, String> {
-    let client = build_http_client(proxy, KEY_TEST_TIMEOUT_SECS)?;
-    let resp = client
-        .get(GEMINI_BASE_URL)
-        .header("x-goog-api-key", api_key)
-        .send()
-        .map_err(|err| format!("Connessione Google fallita: {err}"))?;
-    let status = resp.status();
-    let body = resp.text().unwrap_or_default();
-    if !status.is_success() {
-        let msg = extract_api_error_message(&body);
-        return Err(format!("Google HTTP {}: {msg}", status.as_u16()));
-    }
+fn google_catalog_page(body: &str) -> Result<(Vec<String>, Option<String>), String> {
     let parsed: serde_json::Value =
-        serde_json::from_str(&body).map_err(|err| format!("Risposta Google non valida: {err}"))?;
-    let count = parsed
+        serde_json::from_str(body).map_err(|err| format!("Risposta Google non valida: {err}"))?;
+    let items = parsed
         .get("models")
-        .and_then(|v| v.as_array())
-        .map(|a| a.len())
-        .unwrap_or(0);
-    Ok(format!("Chiave valida ({count} modelli Gemini)"))
+        .and_then(|value| value.as_array())
+        .ok_or_else(|| "Risposta Google priva di elenco modelli.".to_owned())?;
+    let models = items
+        .iter()
+        .filter(|item| {
+            item.get("supportedGenerationMethods")
+                .and_then(|methods| methods.as_array())
+                .is_some_and(|methods| methods.iter().any(|method| method.as_str() == Some("generateContent")))
+        })
+        .filter_map(|item| item.get("name").and_then(|name| name.as_str()))
+        .filter_map(parse_google_model)
+        .collect();
+    let next = parsed
+        .get("nextPageToken")
+        .and_then(|token| token.as_str())
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned);
+    Ok((models, next))
+}
+
+/// Listing confirms API visibility and generation support, not audio capability.
+fn fetch_google_catalog(
+    api_key: &str,
+    proxy: Option<&reqwest::Proxy>,
+) -> Result<Vec<String>, String> {
+    let client = build_http_client(proxy, KEY_TEST_TIMEOUT_SECS)?;
+    let mut models = Vec::new();
+    let mut next: Option<String> = None;
+    let mut seen_tokens = HashSet::new();
+    for _ in 0..MAX_GOOGLE_CATALOG_PAGES {
+        let mut request = client
+            .get(GEMINI_BASE_URL)
+            .header("x-goog-api-key", api_key)
+            .query(&[("pageSize", "100")]);
+        if let Some(token) = next.as_deref() {
+            request = request.query(&[("pageToken", token)]);
+        }
+        let response = request
+            .send()
+            .map_err(|err| format!("Connessione Google fallita: {err}"))?;
+        let status = response.status();
+        let body = response.text().unwrap_or_default();
+        if !status.is_success() {
+            return Err(format!(
+                "Google HTTP {}: {}",
+                status.as_u16(),
+                extract_api_error_message(&body)
+            ));
+        }
+        let (page, token) = google_catalog_page(&body)?;
+        models.extend(page);
+        let Some(token) = token else {
+            models.sort_unstable();
+            models.dedup();
+            return Ok(models);
+        };
+        if !seen_tokens.insert(token.clone()) {
+            return Err("Paginazione Google non valida.".to_owned());
+        }
+        next = Some(token);
+    }
+    Err("Elenco Google troppo esteso; aggiungi il modello manualmente.".to_owned())
 }
 
 #[derive(Deserialize)]
@@ -1350,7 +1457,7 @@ fn build_google_payload(
             data: encoded_audio.to_owned(),
         },
     };
-    let request_json = if model == "gemini-3.5-transcribe" {
+    let request_json = if is_dedicated_google_transcribe(model) {
         // Dedicated STT model: send raw audio + audioTranscriptionConfig without prompt text.
         GeminiRequest {
             contents: vec![GeminiContent {
@@ -1359,7 +1466,11 @@ fn build_google_payload(
             generation_config: Some(GeminiGenerationConfig {
                 temperature: None,
                 audio_transcription_config: Some(GeminiAudioTranscriptionConfig {
-                    mode: "SMART",
+                    mode: if model == "gemini-3.5-transcribe" {
+                        "SMART"
+                    } else {
+                        "VERBATIM"
+                    },
                     language_codes: google_bcp47_language(language).map(|code| vec![code]),
                 }),
             }),
@@ -1451,7 +1562,7 @@ fn extract_gemini_raw_text(raw_body: &str) -> Result<Option<String>, ApiError> {
                 append_text_piece(&mut joined, piece);
                 continue;
             }
-            // Dedicated ASR models (gemini-3.5-transcribe) return structured audioTranscription objects.
+            // Dedicated ASR models can return structured audioTranscription objects.
             if let Some(transcribe) = part.get("audioTranscription") {
                 if let Some(piece) = transcribe.get("text").and_then(|t| t.as_str()) {
                     append_text_piece(&mut joined, piece);
@@ -1467,15 +1578,15 @@ fn extract_gemini_raw_text(raw_body: &str) -> Result<Option<String>, ApiError> {
         }
     }
 
+    if let Some(reason) = first.get("finishReason").and_then(|r| r.as_str())
+        && !reason.eq_ignore_ascii_case("STOP")
+    {
+        return Err(ApiError::fatal(format!(
+            "Trascrizione Gemini incompleta ({reason})."
+        )));
+    }
     let trimmed = joined.trim();
     if trimmed.is_empty() {
-        if let Some(reason) = first.get("finishReason").and_then(|r| r.as_str())
-            && !reason.eq_ignore_ascii_case("STOP")
-        {
-            return Err(ApiError::fatal(format!(
-                "Trascrizione Gemini incompleta ({reason})."
-            )));
-        }
         return Ok(None);
     }
     Ok(Some(trimmed.to_owned()))
@@ -1988,6 +2099,157 @@ pub fn ui_settings_keys_block(
     }
 }
 
+/// Model management stays local until the user explicitly refreshes the API catalog.
+pub fn ui_google_models_block(
+    ui: &mut Ui,
+    stt: &mut SttEngine,
+    settings: &mut Settings,
+    palette: &Palette,
+    actions: &mut Vec<Action>,
+) {
+    theme::paragraph(
+        ui,
+        "Modelli Google · ordine di fallback",
+        theme::medium(13.5),
+        palette.text,
+    );
+    theme::paragraph(
+        ui,
+        "Auto segue questo ordine. Un modello primario scelto viene provato per primo.",
+        theme::regular(12.0),
+        palette.secondary,
+    );
+
+    let mut models = configured_google_models(&settings.stt_google_models);
+    let preferred = normalize_google_model(&settings.stt_google_model);
+    if preferred != AUTO_GOOGLE_MODEL && !models.contains(&preferred) {
+        models.insert(0, preferred.clone());
+        models.truncate(MAX_GOOGLE_MODELS);
+    }
+    let mut changed = false;
+    let mut operation = None;
+    for (index, model) in models.iter().enumerate() {
+        ui.push_id(("stt-google-fallback", model), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("{}. {model}", index + 1));
+                if ui.add_enabled(index > 0, egui::Button::new("↑")).clicked() {
+                    operation = Some((index, 0));
+                }
+                if ui
+                    .add_enabled(index + 1 < models.len(), egui::Button::new("↓"))
+                    .clicked()
+                {
+                    operation = Some((index, 1));
+                }
+                if ui
+                    .add_enabled(models.len() > 1, egui::Button::new("Rimuovi"))
+                    .clicked()
+                {
+                    operation = Some((index, 2));
+                }
+            });
+        });
+    }
+    if let Some((index, operation)) = operation {
+        match operation {
+            0 => models.swap(index, index - 1),
+            1 => models.swap(index, index + 1),
+            _ => {
+                if models.remove(index) == preferred {
+                    settings.stt_google_model = AUTO_GOOGLE_MODEL.to_owned();
+                }
+            }
+        }
+        changed = true;
+    }
+
+    ui.separator();
+    ui.horizontal_wrapped(|ui| {
+        let edit = ui.add(
+            egui::TextEdit::singleline(&mut stt.google_model_draft)
+                .id(Id::unique("stt-custom-google-model"))
+                .hint_text("gemini-transcribe-…")
+                .desired_width(220.0_f32.min(ui.available_width())),
+        );
+        theme::reveal_focus(&edit);
+        let candidate = parse_google_model(&stt.google_model_draft);
+        let can_add = models.len() < MAX_GOOGLE_MODELS
+            && candidate.as_ref().is_some_and(|model| !models.contains(model));
+        let enter = edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+        let add = ui
+            .add_enabled(can_add, egui::Button::new("Aggiungi"))
+            .clicked();
+        if can_add && (add || enter) && let Some(candidate) = candidate {
+            models.push(candidate);
+            stt.google_model_draft.clear();
+            changed = true;
+        }
+    });
+    if !stt.google_model_draft.trim().is_empty() {
+        match parse_google_model(&stt.google_model_draft) {
+            None => {
+                ui.label("ID Gemini non valido o modello Live/TTS non supportato.");
+            }
+            Some(candidate) if models.contains(&candidate) => {
+                ui.label("Modello già presente.");
+            }
+            Some(_) if models.len() >= MAX_GOOGLE_MODELS => {
+                ui.label(format!("Massimo {MAX_GOOGLE_MODELS} modelli."));
+            }
+            Some(_) => {}
+        }
+    }
+    ui.horizontal_wrapped(|ui| {
+        let busy = matches!(stt.google_test, KeyTestState::Testing);
+        ui.add_enabled_ui(!busy && !settings.stt_google_api_key.trim().is_empty(), |ui| {
+            if theme::soft_button(ui, palette, Some(Icon::Refresh), "Aggiorna elenco Google", false)
+                .clicked()
+            {
+                actions.push(Action::TestSttKey(KeyKind::Google));
+            }
+        });
+        if theme::soft_button(ui, palette, None, "Ripristina predefiniti", false).clicked() {
+            models = default_google_models();
+            settings.stt_google_model = AUTO_GOOGLE_MODEL.to_owned();
+            changed = true;
+        }
+    });
+    if !settings.stt_google_api_key.trim().is_empty() {
+        match &stt.google_test {
+            KeyTestState::Idle => {}
+            KeyTestState::Testing => {
+                ui.spinner();
+            }
+            KeyTestState::Ok(message) | KeyTestState::Err(message) => {
+                theme::paragraph(ui, message, theme::regular(12.0), palette.secondary);
+            }
+        }
+        if matches!(stt.google_test, KeyTestState::Ok(_)) {
+            egui::ComboBox::from_id_salt("stt-google-catalog")
+                .selected_text("Scegli dall'elenco Google")
+                .width(220.0_f32.min(ui.available_width()))
+                .show_ui(ui, |ui| {
+                    for model in &stt.google_catalog {
+                        if !models.contains(model) && ui.selectable_label(false, model).clicked() {
+                            stt.google_model_draft = model.clone();
+                        }
+                    }
+                });
+            theme::paragraph(
+                ui,
+                "L'elenco indica disponibilità API, non garantisce il supporto audio. Aggiungi e prova su un vocale; sotto la trascrizione appare il modello realmente usato.",
+                theme::regular(12.0),
+                palette.secondary,
+            );
+        }
+    }
+
+    if changed {
+        settings.stt_google_models = models;
+        actions.push(Action::SettingsChanged);
+    }
+}
+
 struct KeyEditorSpec<'a> {
     kind: KeyKind,
     title: &'a str,
@@ -2260,6 +2522,7 @@ mod tests {
             language: "it".to_owned(),
             model: DEFAULT_GROQ_MODEL.to_owned(),
             google_model: AUTO_GOOGLE_MODEL.to_owned(),
+            google_models: default_google_models(),
             debug: false,
             proxy: None,
         };
@@ -2270,13 +2533,13 @@ mod tests {
         handle.join().unwrap();
 
         assert_eq!(result.text, "Trascrizione di riserva.");
-        assert_eq!(result.model, "gemini-3.5-flash-lite");
+        assert_eq!(result.model, "gemini-3.5-transcribe");
         let paths = seen_paths.lock().unwrap();
         assert_eq!(
             paths.as_slice(),
             &[
+                "/gemini-transcribe-1:generateContent",
                 "/gemini-3.5-transcribe:generateContent",
-                "/gemini-3.5-flash-lite:generateContent",
             ]
         );
     }
@@ -2284,8 +2547,9 @@ mod tests {
     #[test]
     fn google_model_order_and_ladder_formatting() {
         assert_eq!(
-            google_model_order("auto"),
+            google_model_order("auto", &[]),
             vec![
+                "gemini-transcribe-1",
                 "gemini-3.5-transcribe",
                 "gemini-3.5-flash-lite",
                 "gemini-3.1-flash-lite",
@@ -2293,17 +2557,18 @@ mod tests {
             ]
         );
         assert_eq!(
-            google_model_order("gemini-3.1-flash-lite"),
+            google_model_order("gemini-3.1-flash-lite", &[]),
             vec![
                 "gemini-3.1-flash-lite",
+                "gemini-transcribe-1",
                 "gemini-3.5-transcribe",
                 "gemini-3.5-flash-lite",
                 "gemini-4-hydrogen",
             ]
         );
         assert!(
-            format_google_ladder("gemini-3.5-flash-lite")
-                .starts_with("1. gemini-3.5-flash-lite → 2. gemini-3.5-transcribe")
+            format_google_ladder("gemini-3.5-flash-lite", &[])
+                .starts_with("1. gemini-3.5-flash-lite → 2. gemini-transcribe-1")
         );
         assert!(is_placeholder_transcript(NO_SPEECH_TEXT));
         assert!(!is_placeholder_transcript("Ciao"));
@@ -2323,6 +2588,7 @@ mod tests {
             language: "it".to_owned(),
             model: DEFAULT_GROQ_MODEL.to_owned(),
             google_model: "gemini-3.5-flash-lite".to_owned(),
+            google_models: default_google_models(),
             debug: false,
             proxy: None,
         };
@@ -2385,6 +2651,7 @@ mod tests {
         assert_eq!(
             GOOGLE_MODELS,
             &[
+                "gemini-transcribe-1",
                 "gemini-3.5-transcribe",
                 "gemini-3.5-flash-lite",
                 "gemini-3.1-flash-lite",
@@ -2431,6 +2698,59 @@ mod tests {
         )
         .unwrap();
         assert!(hydrogen_json.get("generationConfig").is_none());
+    }
+
+    #[test]
+    fn custom_google_models_are_normalized_deduplicated_and_ordered() {
+        let configured = vec![
+            "models/gemini-transcribe-2".to_owned(),
+            "gemini-transcribe-2".to_owned(),
+            "gemini-transcribe-live-1".to_owned(),
+            "gemini-3.5-flash-lite".to_owned(),
+            "https://example.com/model".to_owned(),
+        ];
+        assert_eq!(
+            google_model_order("auto", &configured),
+            vec!["gemini-transcribe-2", "gemini-3.5-flash-lite"]
+        );
+        assert_eq!(
+            google_model_order("models/gemini-3.5-flash-lite", &configured),
+            vec!["gemini-3.5-flash-lite", "gemini-transcribe-2"]
+        );
+        assert!(parse_google_model("gemini-transcribe-1?key=x").is_none());
+        assert!(parse_google_model("gemini-4-flash-tts").is_none());
+        assert_eq!(configured_google_models(&["invalid".to_owned()]), default_google_models());
+    }
+
+    #[test]
+    fn google_catalog_filters_non_generate_content_and_streaming_models() {
+        let body = r#"{"models":[{"name":"models/gemini-transcribe-1","supportedGenerationMethods":["generateContent"]},{"name":"models/gemini-transcribe-live-1","supportedGenerationMethods":["generateContent"]},{"name":"models/gemini-4-flash","supportedGenerationMethods":["generateContent"]},{"name":"models/gemini-4-other","supportedGenerationMethods":["embedContent"]}],"nextPageToken":"next"}"#;
+        let (models, next) = google_catalog_page(body).unwrap();
+        assert_eq!(models, vec!["gemini-transcribe-1", "gemini-4-flash"]);
+        assert_eq!(next.as_deref(), Some("next"));
+        assert!(google_catalog_page("{}").is_err());
+    }
+
+    #[test]
+    fn new_google_transcribe_models_use_audio_only_verbatim_payload() {
+        for model in ["gemini-transcribe-1", "gemini-transcribe-2", "gemini-4-transcribe"] {
+            let payload: serde_json::Value = serde_json::from_slice(
+                &build_google_payload(model, "audio/ogg", "AQID", "it").unwrap(),
+            )
+            .unwrap();
+            assert_eq!(payload["contents"][0]["parts"].as_array().unwrap().len(), 1);
+            assert_eq!(payload["contents"][0]["parts"][0]["inlineData"]["mimeType"], "audio/ogg");
+            assert_eq!(payload["generationConfig"]["audioTranscriptionConfig"]["mode"], "VERBATIM");
+            assert_eq!(payload["generationConfig"]["audioTranscriptionConfig"]["languageCodes"][0], "it-IT");
+        }
+    }
+
+    #[test]
+    fn google_transcribe_one_response_and_incomplete_result() {
+        let raw = r#"{"candidates":[{"content":{"parts":[{"audioTranscription":{"text":"Ciao Davide."}}]},"finishReason":"STOP"}]}"#;
+        assert_eq!(extract_gemini_text(raw).unwrap(), "Ciao Davide.");
+        let partial = r#"{"candidates":[{"content":{"parts":[{"text":"Parziale"}]},"finishReason":"MAX_TOKENS"}]}"#;
+        assert!(extract_gemini_raw_text(partial).is_err());
     }
 
     #[test]

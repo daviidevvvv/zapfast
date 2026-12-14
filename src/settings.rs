@@ -573,6 +573,8 @@ pub struct Settings {
     pub stt_model: String,
     /// Preferred primary Google Gemini STT model (`auto` uses the ordered fallback ladder).
     pub stt_google_model: String,
+    /// Editable Google model ladder, used in order when the primary is automatic.
+    pub stt_google_models: Vec<String>,
     /// Whether verbose speech-to-text logging is enabled.
     pub stt_debug: bool,
 }
@@ -639,6 +641,7 @@ impl Default for Settings {
             stt_language: crate::stt::DEFAULT_LANGUAGE.to_owned(),
             stt_model: crate::stt::DEFAULT_GROQ_MODEL.to_owned(),
             stt_google_model: crate::stt::AUTO_GOOGLE_MODEL.to_owned(),
+            stt_google_models: crate::stt::default_google_models(),
             stt_debug: false,
         }
     }
@@ -1161,6 +1164,7 @@ mod tests {
             serde_json::from_str(r#"{"theme":"light","future_field":1}"#).expect("parses");
         assert_eq!(parsed.theme, ThemeChoice::Light);
         assert_eq!(parsed.stt_google_model, crate::stt::AUTO_GOOGLE_MODEL);
+        assert_eq!(parsed.stt_google_models, crate::stt::default_google_models());
         assert!(parsed.enter_sends);
         assert!(parsed.check_for_updates);
         assert!(!parsed.download_updates_automatically);

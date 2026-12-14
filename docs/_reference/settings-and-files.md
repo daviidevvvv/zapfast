@@ -117,7 +117,21 @@ attach the archive, keys, or full logs from older releases.
 
 ## Settings
 
-Changes on the Settings page are saved to `settings.json` immediately. The
+Changes on the Settings page are saved to `settings.json` immediately.
+
+In the voice transcription section of this fork, Google uses
+`gemini-transcribe-1` first by default, followed by the existing fallbacks.
+You can add a Gemini model ID manually, select it as primary, reorder or remove
+fallbacks, and restore the defaults. Refresh the Google model catalog with your
+configured key to see candidates that advertise `generateContent`; catalog
+visibility does not establish audio compatibility. Live and TTS models are not
+supported by this prerecorded-audio workflow. To test a candidate, choose it
+as primary and select **Riprova** on a voice note you are willing to submit to
+the configured API; the result shows the provider and actual model used.
+Existing saved primary choices are preserved, and no existing transcripts are
+invalidated. Set the provider to Google to test Google's ladder rather than
+Groq. New dedicated transcription models receive an audio-only, verbatim
+request; older 3.5 Transcribe keeps its existing SMART mode. The
 search field at the top (`Ctrl+F`, Command+F on macOS) finds a setting by its
 name or description, in the interface language or in English.
 

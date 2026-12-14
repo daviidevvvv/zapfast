@@ -1032,7 +1032,10 @@ fn sections(app: &App) -> Vec<Section> {
             }
         },
     );
-    let google_ladder = crate::stt::format_google_ladder(&app.settings.stt_google_model);
+    let google_ladder = crate::stt::format_google_ladder(
+        &app.settings.stt_google_model,
+        &app.settings.stt_google_models,
+    );
     stt_section.row(
         translated(locale, "Modello Google"),
         Text {
@@ -1067,14 +1070,36 @@ fn sections(app: &App) -> Vec<Section> {
                         app.settings.stt_google_model = crate::stt::AUTO_GOOGLE_MODEL.to_owned();
                         app.actions.push(Action::SettingsChanged);
                     }
-                    for &candidate in crate::stt::GOOGLE_MODELS {
-                        if theme_option(ui, &palette, candidate, normalized == candidate) {
-                            app.settings.stt_google_model = candidate.to_owned();
+                    let options = crate::stt::google_model_order(
+                        &normalized,
+                        &app.settings.stt_google_models,
+                    );
+                    for candidate in options {
+                        if theme_option(ui, &palette, &candidate, normalized == candidate) {
+                            app.settings.stt_google_model = candidate;
                             app.actions.push(Action::SettingsChanged);
                         }
                     }
                 });
             theme::reveal_focus(&response.response);
+        },
+    );
+    stt_section.block(
+        vec![
+            translated(locale, "Modelli Google"),
+            translated(locale, "Aggiungi modello personalizzato"),
+            translated(locale, "Trascrizione vocale"),
+            translated(locale, "Fallback"),
+        ],
+        |ui, app| {
+            let palette = app.palette;
+            crate::stt::ui_google_models_block(
+                ui,
+                &mut app.stt,
+                &mut app.settings,
+                &palette,
+                &mut app.actions,
+            );
         },
     );
     stt_section.toggle(
