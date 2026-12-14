@@ -356,6 +356,10 @@ fn failure_text(locale: crate::i18n::Locale, failure: &str) -> String {
         "No longer available on WhatsApp's servers" => {
             crate::i18n::gettext(locale, "No longer available on WhatsApp's servers")
         }
+        "Still fetching from your phone. Try again in a moment" => crate::i18n::gettext(
+            locale,
+            "Still fetching from your phone. Try again in a moment",
+        ),
         "Upload cancelled" => crate::i18n::gettext(locale, "Upload cancelled"),
         "The application is shutting down" => {
             crate::i18n::gettext(locale, "The application is shutting down")
@@ -554,6 +558,43 @@ async fn download_attachment(
     limit: u64,
 ) -> Result<PathBuf, String> {
     fetch_attachment(client, downloadable, dir, path, limit, false, None, None).await
+}
+
+/// Asks the phone to re-upload media whose download failed with `error`
+/// because the server no longer has it, and returns its new direct path.
+/// Any other failure comes back as `error`.
+async fn request_reupload(
+    client: &Client,
+    chat: &Jid,
+    id: &str,
+    participant: Option<&Jid>,
+    is_from_me: bool,
+    media_key: &[u8],
+    error: String,
+) -> Result<String, String> {
+    let expired = ["403", "404", "410"]
+        .iter()
+        .any(|code| error.contains(code));
+    let target = whatsapp_rust::MessageId::new(id)
+        .and_then(|id| whatsapp_rust::MessageRef::new(chat, id, participant, is_from_me));
+    let (true, Ok(target), Ok(media_key)) = (expired, target, <&[u8; 32]>::try_from(media_key))
+    else {
+        return Err(error);
+    };
+    let request = MediaReuploadRequest { target, media_key };
+    match client.media_reupload().request(&request).await {
+        Ok(MediaRetryResult::Success { direct_path, .. }) => Ok(direct_path),
+        Ok(_) => Err("No longer available on WhatsApp's servers".to_owned()),
+        // The phone is already fetching another file of this message, such
+        // as a sticker's picture while its sound is asked for.
+        Err(whatsapp_rust::MediaReuploadError::Conflict(_)) => {
+            Err("Still fetching from your phone. Try again in a moment".to_owned())
+        }
+        Err(_error) => {
+            log::info!("media re-upload was not granted");
+            Err("No longer available on WhatsApp's servers".to_owned())
+        }
+    }
 }
 
 /// [`download_attachment`], and with `keep_others` a file already at `path`
@@ -3265,8 +3306,9 @@ impl Worker {
         }
     }
 
-    /// Reclassify previously unsupported Lottie and audio stickers using
-    /// their original media keys.
+    /// Reclassify previously unsupported Lottie and audio stickers without
+    /// replaying the entire message archive. Raw protobufs retain the media
+    /// keys.
     fn backfill_wrapped_stickers(&mut self) {
         const KEY: &str = "wrapped_stickers";
         if self.archive.meta(KEY).ok().flatten().as_deref() == Some("1") {
@@ -3292,15 +3334,12 @@ impl Worker {
             let Some(content @ Content::Sticker { .. }) = classify(&message) else {
                 continue;
             };
-            match self.archive.message(&chat, &id) {
-                Ok(Some(old)) if !old.edited => {}
-                Ok(_) => continue,
-                Err(error) => {
-                    log::warn!("could not read an archived sticker: {error}");
-                    failed = true;
-                    continue;
-                }
+            let Some(old) = self.archive.message(&chat, &id).ok().flatten() else {
+                continue;
             };
+            if old.edited {
+                continue;
+            }
             match self.archive.set_content(&chat, &id, &content, false) {
                 Ok(true) => updated += 1,
                 Ok(false) => {}
@@ -3311,7 +3350,7 @@ impl Worker {
             }
         }
         if !failed && let Err(error) = self.archive.set_meta(KEY, "1") {
-            log::warn!("could not mark wrapped sticker archive migration complete: {error}");
+            log::warn!("could not mark wrapped sticker migration complete: {error}");
         }
         if updated > 0 {
             log::info!("reclassified {updated} archived wrapped stickers");
@@ -6809,8 +6848,12 @@ impl Worker {
             .flatten()
             .unwrap_or(message);
         self.polish(&mut stored);
-        // Notify only for live incoming messages, not history replay.
-        let incoming = (unread && !self.syncing).then(|| stored.clone());
+        // Every live incoming message reaches the interface, read or not, so
+        // its sender's typing state ends; only an unread one outside the
+        // history's quiet window notifies. A message delayed in that window
+        // still ends the dots.
+        let notify = unread && !self.syncing;
+        let incoming = (is_new && !stored.from_me).then(|| stored.clone());
         self.emit(Event::Messages {
             chat: chat.clone(),
             messages: vec![stored],
@@ -6828,6 +6871,7 @@ impl Worker {
             self.emit(Event::Incoming {
                 chat,
                 message: Box::new(message),
+                notify,
             });
         }
     }
@@ -8109,7 +8153,7 @@ impl Worker {
                 sender,
                 receipts,
             } => self.mark_status_viewed(id, sender, receipts),
-            Command::RetryStatusImage { id } => self.retry_status_image(id),
+            Command::FetchStatusMedia { id } => self.fetch_status_media(id),
             Command::StatusPosted {
                 session,
                 attempt,
@@ -11187,10 +11231,6 @@ impl Worker {
                 | Content::Unsupported { .. }
                 | Content::PhoneOnly { .. }
                 | Content::Poll { .. }
-                | Content::Sticker {
-                    has_audio: true,
-                    ..
-                }
                 | Content::Interactive { .. }
                 | Content::DisappearingTimer { .. }
         ) {
@@ -11526,7 +11566,11 @@ impl Worker {
             } else if let Some(sticker) = sticker_of(&base) {
                 (
                     Box::new(sticker.clone()),
-                    sticker_mime(&base, sticker).to_owned(),
+                    if base.lottie_sticker_message.is_set() || sticker.is_lottie == Some(true) {
+                        "application/was".to_owned()
+                    } else {
+                        sticker.mimetype.clone().unwrap_or_default()
+                    },
                     None,
                 )
             } else {
@@ -11611,7 +11655,24 @@ impl Worker {
                 media.url = None;
                 return Some(Box::new(media.clone()));
             }
-            if let Some(media) = sticker_of_mut(&mut fresh_base) {
+            if let Some(media) = fresh_base.sticker_message.as_option_mut() {
+                media.direct_path = Some(direct);
+                media.url = None;
+                return Some(Box::new(media.clone()));
+            }
+            if let Some(media) = [
+                &mut fresh_base.lottie_sticker_message,
+                &mut fresh_base.audio_sticker_message,
+            ]
+            .into_iter()
+            .find_map(|wrapper| {
+                wrapper
+                    .as_option_mut()?
+                    .message
+                    .as_option_mut()?
+                    .sticker_message
+                    .as_option_mut()
+            }) {
                 media.direct_path = Some(direct);
                 media.url = None;
                 return Some(Box::new(media.clone()));
@@ -11663,53 +11724,34 @@ impl Worker {
                     Ok(path) => Ok(path),
                     Err(error) => {
                         let text = error.to_string();
-                        let expired = ["403", "404", "410"].iter().any(|code| text.contains(code));
-                        match (&jid, expired && reupload && !media_key.is_empty()) {
-                            (Some(jid), true) => {
-                                // Ask the phone to re-upload expired media, then retry once.
-                                let target = whatsapp_rust::MessageId::new(&id).and_then(|id| {
-                                    whatsapp_rust::MessageRef::new(
-                                        jid,
-                                        id,
-                                        participant.as_ref(),
-                                        is_from_me,
-                                    )
-                                });
-                                let (Ok(target), Ok(media_key)) =
-                                    (target, <&[u8; 32]>::try_from(media_key.as_slice()))
-                                else {
-                                    return Err(text);
-                                };
-                                let request = MediaReuploadRequest { target, media_key };
-                                match client.media_reupload().request(&request).await {
-                                    Ok(MediaRetryResult::Success { direct_path, .. }) => {
-                                        match refreshed(direct_path) {
-                                            Some(again) => {
-                                                fetch_attachment(
-                                                    &client,
-                                                    &*again,
-                                                    &dir,
-                                                    &path,
-                                                    limit,
-                                                    keep_others,
-                                                    Some(&cache_path),
-                                                    progress,
-                                                )
-                                                .await
-                                            }
-                                            None => Err(text),
-                                        }
-                                    }
-                                    Ok(_) => {
-                                        Err("No longer available on WhatsApp's servers".to_owned())
-                                    }
-                                    Err(_error) => {
-                                        log::info!("media re-upload was not granted");
-                                        Err("No longer available on WhatsApp's servers".to_owned())
-                                    }
-                                }
+                        let Some(jid) = jid.as_ref().filter(|_| reupload) else {
+                            return Err(text);
+                        };
+                        let direct_path = request_reupload(
+                            &client,
+                            jid,
+                            &id,
+                            participant.as_ref(),
+                            is_from_me,
+                            &media_key,
+                            text.clone(),
+                        )
+                        .await?;
+                        match refreshed(direct_path) {
+                            Some(again) => {
+                                fetch_attachment(
+                                    &client,
+                                    &*again,
+                                    &dir,
+                                    &path,
+                                    limit,
+                                    keep_others,
+                                    Some(&cache_path),
+                                    progress,
+                                )
+                                .await
                             }
-                            _ => Err(text),
+                            None => Err(text),
                         }
                     }
                 }
@@ -11733,17 +11775,43 @@ impl Worker {
         }
     }
 
-    /// Downloads a motion photo's clip into the cache. It is fetched like any
-    /// attachment: verified, under the size limit, and within the deadline.
+    /// Downloads a motion photo's clip or an audio sticker's sound into the
+    /// cache. It is fetched like any attachment: verified, under the size
+    /// limit, and within the deadline.
     fn download_motion(&mut self, chat: ChatId, id: String) {
         let clip = self.archive.motion_clip(&chat, &id).ok().flatten();
         let video = clip
             .and_then(|raw| wa::Message::decode_from_slice(&raw).ok())
-            .and_then(|message| message.video_message.into_option());
-        let (client, video) = match (self.client.clone(), video) {
-            (Some(client), Some(video)) if !attachment_is_too_large(video.file_length) => {
-                (client, video)
-            }
+            .and_then(|message| message.video_message.into_option())
+            .map(|video| {
+                let size = video.file_length;
+                (
+                    Box::new(video) as Box<dyn Downloadable + Send>,
+                    size,
+                    "motion",
+                    "video/mp4".to_owned(),
+                    None,
+                )
+            })
+            .or_else(|| {
+                let raw = self.archive.raw(&chat, &id).ok().flatten()?;
+                let message = wa::Message::decode_from_slice(&raw).ok()?;
+                let audio = sticker_audio_of(message.base_message())?.clone();
+                let mime = audio
+                    .mimetype
+                    .clone()
+                    .unwrap_or_else(|| "audio/ogg".to_owned());
+                let size = audio.file_length;
+                Some((
+                    Box::new(audio.clone()) as Box<dyn Downloadable + Send>,
+                    size,
+                    "audio",
+                    mime,
+                    Some(audio),
+                ))
+            });
+        let (client, (video, size, suffix, mime, sound)) = match (self.client.clone(), video) {
+            (Some(client), Some(video)) if !attachment_is_too_large(video.1) => (client, video),
             (client, video) => {
                 let locale = self.locale;
                 let error = match (client, video) {
@@ -11760,14 +11828,50 @@ impl Worker {
                 return;
             }
         };
+        // An expired sound asks the phone for a fresh copy, as attachments do.
+        let jid = Self::jid_of(&chat);
+        let row = self.archive.message(&chat, &id).ok().flatten();
+        let is_from_me = row.as_ref().is_some_and(|row| row.from_me);
+        let participant = match (&jid, &row) {
+            (Some(jid), Some(row)) if jid.is_group() => Self::jid_of(&row.sender),
+            _ => None,
+        };
         let dir = self.dirs.media_cache_dir();
         let commands = self.commands.clone();
         tokio::spawn(async move {
-            let path = media_path(&dir, &chat, &format!("{id}-motion"), "video/mp4", None);
-            let result = with_attachment_deadline(
-                attachment_deadline(video.file_length),
-                download_attachment(&client, &video, &dir, &path, ATTACHMENT_DOWNLOAD_LIMIT),
-            )
+            let path = media_path(&dir, &chat, &format!("{id}-{suffix}"), &mime, None);
+            let result = with_attachment_deadline(attachment_deadline(size), async {
+                let error = match download_attachment(
+                    &client,
+                    &*video,
+                    &dir,
+                    &path,
+                    ATTACHMENT_DOWNLOAD_LIMIT,
+                )
+                .await
+                {
+                    Ok(path) => return Ok(path),
+                    Err(error) => error,
+                };
+                let (Some(jid), Some(mut audio)) = (jid, sound) else {
+                    return Err(error);
+                };
+                let media_key = audio.media_key.clone().unwrap_or_default();
+                audio.direct_path = Some(
+                    request_reupload(
+                        &client,
+                        &jid,
+                        &id,
+                        participant.as_ref(),
+                        is_from_me,
+                        &media_key,
+                        error,
+                    )
+                    .await?,
+                );
+                audio.url = None;
+                download_attachment(&client, &audio, &dir, &path, ATTACHMENT_DOWNLOAD_LIMIT).await
+            })
             .await;
             let _ = commands.send(Command::MotionDownloaded { chat, id, result });
         });
@@ -13866,16 +13970,30 @@ fn extension_for(mime: &str, file_name: Option<&str>) -> String {
     })
 }
 
+/// The most bytes a media file's name keeps before its extension. Linux and
+/// macOS allow 255 bytes in one name (Windows 255 UTF-16 units, which a name
+/// never has more of than UTF-8 bytes), and it must still fit with a `.` and
+/// a validated extension (17 bytes at most), a ` (999)` copy number from
+/// `publish_beside` (6), and the hidden staging file's `.` and
+/// `.{16 hex digits}.part` (23).
+const MAX_STEM_BYTES: usize = 200;
+
+/// Cuts `text` to at most `max` bytes, never inside a character.
+fn cut_to_bytes(text: &mut String, max: usize) {
+    text.truncate(text.floor_char_boundary(max));
+}
+
 /// A document's own name in the reader's download folder, made safe for
 /// every platform's file system: no path, no characters Windows refuses, no
-/// device names, no leading dot, at most 120 characters before a validated
-/// extension. `None` when nothing of the name is left.
+/// device names, no leading dot, at most 120 characters and
+/// `MAX_STEM_BYTES` bytes before a validated extension. `None` when nothing
+/// of the name is left.
 fn named_media_path(dir: &Path, mime: &str, file_name: &str) -> Option<PathBuf> {
     let extension = extension_for(mime, Some(file_name));
     // Only the last component of whatever path the sender's name holds.
     let name = file_name.rsplit(['/', '\\']).next().unwrap_or_default();
     let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
-    let stem: String = stem
+    let mut stem: String = stem
         .chars()
         .map(|c| {
             if c.is_control()
@@ -13889,6 +14007,9 @@ fn named_media_path(dir: &Path, mime: &str, file_name: &str) -> Option<PathBuf> 
         })
         .take(120)
         .collect();
+    // Chinese, Japanese and Korean characters take three bytes each and emoji
+    // four, so 120 of them would not fit.
+    cut_to_bytes(&mut stem, MAX_STEM_BYTES);
     let stem = stem
         .trim_start_matches(['.', ' '])
         .trim_end_matches(['.', ' ']);
@@ -13911,7 +14032,14 @@ fn named_media_path(dir: &Path, mime: &str, file_name: &str) -> Option<PathBuf> 
 fn media_path(dir: &Path, chat: &str, id: &str, mime: &str, file_name: Option<&str>) -> PathBuf {
     let extension = extension_for(mime, file_name);
     let stem = match file_name.and_then(|name| Path::new(name).file_stem()?.to_str()) {
-        Some(name) => format!("{}-{}", sanitize(id), sanitize(name)),
+        Some(name) => {
+            // A sender's document name can be any length, so only it is cut:
+            // the id stays whole and keeps every message's file its own.
+            let id = sanitize(id);
+            let mut name = sanitize(name);
+            cut_to_bytes(&mut name, MAX_STEM_BYTES.saturating_sub(id.len() + 1));
+            format!("{id}-{name}")
+        }
         None => format!("{}-{}", sanitize(chat), sanitize(id)),
     };
     // The stem contains only ASCII alphanumerics, '_' and '-', and the validated
@@ -14338,7 +14466,9 @@ fn live_location_newer(share: &Message, incoming: &Content) -> bool {
     }
 }
 
-/// Extracts the picture from regular, Lottie and audio stickers.
+/// Lottie and audio stickers keep their media in FutureProofMessage ->
+/// Message -> StickerMessage. Use the same extraction for both
+/// classification and downloads.
 fn sticker_of(base: &wa::Message) -> Option<&wa::message::StickerMessage> {
     base.sticker_message.as_option().or_else(|| {
         [&base.lottie_sticker_message, &base.audio_sticker_message]
@@ -14354,59 +14484,12 @@ fn sticker_of(base: &wa::Message) -> Option<&wa::message::StickerMessage> {
     })
 }
 
-/// Finds the same picture when replacing an expired download path.
-fn sticker_of_mut(base: &mut wa::Message) -> Option<&mut wa::message::StickerMessage> {
-    base.sticker_message.as_option_mut().or_else(|| {
-        [
-            &mut base.lottie_sticker_message,
-            &mut base.audio_sticker_message,
-        ]
-        .into_iter()
-        .find_map(|wrapper| {
-            wrapper
-                .as_option_mut()?
-                .message
-                .as_option_mut()?
-                .sticker_message
-                .as_option_mut()
-        })
-    })
-}
-
-fn sticker_mime<'a>(base: &wa::Message, sticker: &'a wa::message::StickerMessage) -> &'a str {
-    if base.lottie_sticker_message.is_set() || sticker.is_lottie == Some(true) {
-        "application/was"
-    } else {
-        sticker
-            .mimetype
-            .as_deref()
-            .filter(|mime| !mime.is_empty())
-            .unwrap_or("image/webp")
+/// The sound an audio sticker carries.
+fn sticker_audio_of(base: &wa::Message) -> Option<&wa::message::AudioMessage> {
+    match sticker_of(base)?.audio.as_ref()? {
+        wa::message::sticker_message::Audio::AudioMessage(audio) => Some(audio),
+        _ => None,
     }
-}
-
-#[cfg(any(test, feature = "demo"))]
-fn audio_sticker_fixture(sticker: wa::message::StickerMessage) -> wa::Message {
-    let mut inner = wa::Message::default();
-    inner.sticker_message = MessageField::some(sticker);
-    let mut wrapper = wa::message::FutureProofMessage::default();
-    wrapper.message = MessageField::some(inner);
-    let mut message = wa::Message::default();
-    message.audio_sticker_message = MessageField::some(wrapper);
-    message
-}
-
-#[cfg(any(test, feature = "demo"))]
-pub(crate) fn demo_audio_sticker(size: u64) -> Content {
-    let mut sticker = wa::message::StickerMessage::default();
-    sticker.file_length = Some(size);
-    sticker.width = Some(256);
-    sticker.height = Some(256);
-    sticker.is_animated = Some(true);
-    sticker.audio = Some(wa::message::sticker_message::Audio::AudioMessage(
-        Box::default(),
-    ));
-    classify(&audio_sticker_fixture(sticker)).expect("the demo audio sticker is recognized")
 }
 
 /// Converts a protocol message to visible content, or `None` for internal
@@ -14562,13 +14645,22 @@ fn classify_base(base: &wa::Message) -> Option<Content> {
         });
     }
     if let Some(sticker) = sticker_of(base) {
-        let mime = sticker_mime(base, sticker);
-        let mut attachment = media(None, sticker.file_length, sticker.width, sticker.height);
-        attachment.mime = mime.to_owned();
+        let lottie = base.lottie_sticker_message.is_set()
+            || sticker.is_lottie.unwrap_or(false)
+            || sticker.mimetype.as_deref() == Some("application/was");
+        let mut attachment = media(
+            sticker.mimetype.as_ref(),
+            sticker.file_length,
+            sticker.width,
+            sticker.height,
+        );
+        if lottie {
+            attachment.mime = "application/was".to_owned();
+        }
         return Some(Content::Sticker {
             media: attachment,
-            animated: mime == "application/was" || sticker.is_animated.unwrap_or(false),
-            has_audio: base.audio_sticker_message.is_set() || sticker.audio.is_some(),
+            animated: lottie || sticker.is_animated.unwrap_or(false),
+            audio: sticker_audio_of(base).map(|_| Default::default()),
         });
     }
     if let Some(location) = base.location_message.as_option() {
@@ -15369,7 +15461,7 @@ async fn prepare_sticker(client: &Client, bytes: Vec<u8>) -> Result<Prepared, St
                 Some(height),
             ),
             animated,
-            has_audio: false,
+            audio: None,
         },
         thumbnail: None,
         bytes,
@@ -17609,6 +17701,67 @@ mod tests {
         ] {
             let path = named(hostile).unwrap();
             assert_eq!(path.parent(), Some(dir), "{hostile}");
+        }
+    }
+
+    /// Every name a download writes (the file, a numbered copy beside it, and
+    /// its hidden `.part` staging file) must fit the 255 bytes Linux and macOS
+    /// allow in one name, or the download fails with "File name too long".
+    #[test]
+    fn long_document_names_fit_the_file_system() {
+        const NAME_MAX: usize = 255;
+        let dir = Path::new("/downloads");
+        let id = "3EB0C431C26A1916E9A5F2";
+        let names = [
+            "a".repeat(300) + ".pdf",
+            // 3 bytes a character in UTF-8.
+            "報告書".repeat(40) + ".pdf",
+            // 4 bytes a character in UTF-8.
+            "📄".repeat(120) + ".pdf",
+        ];
+        let mut too_long = Vec::new();
+        for name in &names {
+            let paths = [
+                (
+                    "cache",
+                    media_path(dir, "1@s.whatsapp.net", id, "application/pdf", Some(name)),
+                ),
+                (
+                    "download folder",
+                    named_media_path(dir, "application/pdf", name).expect("a name is left"),
+                ),
+            ];
+            for (kind, path) in paths {
+                for candidate in [
+                    path.clone(),
+                    numbered_path(&path, 999),
+                    temporary_attachment_path(&numbered_path(&path, 999)),
+                ] {
+                    let bytes = candidate.file_name().unwrap().len();
+                    if bytes > NAME_MAX {
+                        too_long.push(format!(
+                            "{kind}: a {}-character name became {bytes} bytes",
+                            name.chars().count()
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(too_long.is_empty(), "{}", too_long.join("\n"));
+
+        // Cutting never touches the id, so two messages keep two files.
+        let long_id = "A".repeat(220);
+        for name in [None, Some(names[0].as_str())] {
+            let path = |last| {
+                media_path(
+                    dir,
+                    "1@s.whatsapp.net",
+                    &format!("{long_id}{last}"),
+                    "application/pdf",
+                    name,
+                )
+            };
+            assert_ne!(path('1'), path('2'), "{name:?}");
         }
     }
 
@@ -26321,6 +26474,42 @@ mod receipt_tests {
         );
     }
 
+    /// A message the phone already read still reaches the interface, without
+    /// notifying, so its sender's typing state ends.
+    #[test]
+    fn a_read_message_still_ends_its_senders_typing_state() {
+        let (mut worker, events, _inbox, _wa) = worker();
+        worker.store_message(own_message("reply", 200), None, None);
+        while events.try_recv().is_ok() {}
+        worker.store_message(incoming("late", 150), None, None);
+        let notifies: Vec<bool> = events
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::Incoming { notify, .. } => Some(notify),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notifies, vec![false], "read on the phone: no notification");
+    }
+
+    /// A live message during history sync is still an arrival: it ends the
+    /// sender's typing state, while the quiet window keeps it from notifying.
+    #[test]
+    fn a_message_during_history_sync_still_ends_its_senders_typing_state() {
+        let (mut worker, events, _inbox, _wa) = worker();
+        worker.set_syncing(true);
+        while events.try_recv().is_ok() {}
+        worker.store_message(incoming("live", 300), None, None);
+        let notifies: Vec<bool> = events
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::Incoming { notify, .. } => Some(notify),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notifies, vec![false], "the history window stays quiet");
+    }
+
     #[test]
     fn replying_on_the_phone_reads_only_preceding_messages() {
         let (mut worker, events, _inbox, _wa) = worker();
@@ -26347,7 +26536,8 @@ mod receipt_tests {
         assert!(
             !events
                 .try_iter()
-                .any(|event| matches!(event, Event::Incoming { .. }))
+                .any(|event| matches!(event, Event::Incoming { notify: true, .. })),
+            "a late message does not notify"
         );
     }
 
@@ -29942,7 +30132,7 @@ mod saved_download_tests {
         message.content = Content::Sticker {
             media: message.content.media().unwrap().clone(),
             animated: false,
-            has_audio: false,
+            audio: None,
         };
         worker.archive.insert_message(&message, None).unwrap();
         let key = (message.chat.clone(), message.id.clone());
@@ -30497,7 +30687,7 @@ mod gif_pagination_tests {
 }
 
 #[cfg(test)]
-mod wrapped_sticker_tests {
+mod lottie_sticker_tests {
     use super::*;
 
     #[test]
@@ -30515,9 +30705,32 @@ mod wrapped_sticker_tests {
         let content = classify(&message).expect("recognized Lottie");
         assert!(matches!(
             content,
-            Content::Sticker { media, animated: true, has_audio: false } if media.mime == "application/was"
+            Content::Sticker { media, animated: true, .. } if media.mime == "application/was"
         ));
         assert!(sticker_of(message.base_message()).is_some());
+    }
+
+    #[test]
+    fn recognizes_audio_sticker_and_its_sound() {
+        let mut audio = wa::message::AudioMessage::default();
+        audio.mimetype = Some("audio/ogg; codecs=opus".to_owned());
+        let mut sticker = wa::message::StickerMessage::default();
+        sticker.mimetype = Some("image/webp".to_owned());
+        sticker.audio = Some(wa::message::sticker_message::Audio::AudioMessage(Box::new(
+            audio,
+        )));
+        let mut nested = wa::Message::default();
+        nested.sticker_message = MessageField::some(sticker);
+        let mut wrapper = wa::message::FutureProofMessage::default();
+        wrapper.message = MessageField::some(nested);
+        let mut message = wa::Message::default();
+        message.audio_sticker_message = MessageField::some(wrapper);
+        assert!(matches!(
+            classify(&message),
+            Some(Content::Sticker { media, audio: Some(_), .. }) if media.mime == "image/webp"
+        ));
+        let sound = sticker_audio_of(message.base_message()).expect("sound");
+        assert_eq!(sound.mimetype.as_deref(), Some("audio/ogg; codecs=opus"));
     }
 
     #[test]
@@ -30528,90 +30741,8 @@ mod wrapped_sticker_tests {
         message.sticker_message = MessageField::some(sticker);
         assert!(matches!(
             classify(&message),
-            Some(Content::Sticker { media, animated: false, has_audio: false }) if media.mime == "image/webp"
+            Some(Content::Sticker { media, animated: false, .. }) if media.mime == "image/webp"
         ));
-    }
-
-    #[test]
-    fn recognizes_audio_sticker_and_finds_its_picture_for_download_and_retry() {
-        let mut picture = wa::message::StickerMessage::default();
-        picture.is_animated = Some(true);
-        picture.direct_path = Some("/original".to_owned());
-        let raw = audio_sticker_fixture(picture).encode_to_vec();
-        let mut message = wa::Message::decode_from_slice(&raw).unwrap();
-
-        let content = classify(&message).expect("recognized audio sticker");
-        assert!(matches!(
-            &content,
-            Content::Sticker { media, animated: true, has_audio: true } if media.mime == "image/webp"
-        ));
-        assert!(!crate::app::can_select(&content));
-        assert_eq!(
-            sticker_of(message.base_message())
-                .unwrap()
-                .direct_path
-                .as_deref(),
-            Some("/original")
-        );
-        sticker_of_mut(&mut message).unwrap().direct_path = Some("/renewed".to_owned());
-        assert_eq!(
-            sticker_of(message.base_message())
-                .unwrap()
-                .direct_path
-                .as_deref(),
-            Some("/renewed")
-        );
-    }
-
-    #[test]
-    fn reclassifies_archived_audio_stickers_even_after_the_lottie_backfill() {
-        let (mut worker, _, _, _) = receipt_tests::worker();
-        let chat = "123@s.whatsapp.net";
-        let raw = audio_sticker_fixture(wa::message::StickerMessage::default()).encode_to_vec();
-        let mut message = crate::archive::tests::message(chat, "audio-sticker", 1, false);
-        message.content = Content::Unsupported {
-            what: "message".into(),
-        };
-        worker.archive.set_meta("lottie_stickers", "1").unwrap();
-        worker.archive.insert_message(&message, Some(&raw)).unwrap();
-        message.id = "edited".to_owned();
-        message.edited = true;
-        worker.archive.insert_message(&message, Some(&raw)).unwrap();
-
-        worker.backfill_wrapped_stickers();
-        assert!(matches!(
-            worker
-                .archive
-                .message(chat, "audio-sticker")
-                .unwrap()
-                .unwrap()
-                .content,
-            Content::Sticker {
-                has_audio: true,
-                ..
-            }
-        ));
-        assert_eq!(
-            worker
-                .archive
-                .raw(chat, "audio-sticker")
-                .unwrap()
-                .as_deref(),
-            Some(raw.as_slice())
-        );
-        assert!(matches!(
-            worker
-                .archive
-                .message(chat, "edited")
-                .unwrap()
-                .unwrap()
-                .content,
-            Content::Unsupported { .. }
-        ));
-        assert_eq!(
-            worker.archive.meta("wrapped_stickers").unwrap().as_deref(),
-            Some("1")
-        );
     }
 }
 

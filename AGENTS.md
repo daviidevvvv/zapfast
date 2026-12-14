@@ -103,7 +103,13 @@ protocol. These notes are for coding agents and new contributors.
   chats' avatars fill it between the two (`chats::compact_list`); beside the
   list they would only repeat it. On macOS the traffic lights reach
   past it over the header beside it, which leaves `rail::lights_overhang`
-  free; a narrow window hides the rail with the list. The Calls tab keeps
+  free (their footprint already ends AppKit's gap after them, so headers do
+  not add their own margin again); beside the list, wherever the window's
+  buttons sit over the rail (the lights, or GNOME's drawn on the left), the
+  rail's top 60 points take the list's colour, one title bar with the
+  headers. The first plate sits as far under whatever is above it (that
+  bar, the lights' strip, the buttons' row, or the window's top) as from the
+  rail's side (`rail::buttons_row`); a narrow window hides the rail with the list. The Calls tab keeps
   the open chat beside its history (`App::chat_view`), and a picked call row
   opens its chat there. Our avatar opens the account switcher
   (`src/ui/accounts.rs`): only the accounts (picture, name or number, unread
@@ -148,6 +154,10 @@ protocol. These notes are for coding agents and new contributors.
   carries `motion`; the badge downloads the clip on a click
   (`Command::DownloadMotion`, cache only, same limit) and plays it muted through
   `animation::frame`; the image preview plays it through `Action::ExpandVideo`. Other wrapped children are not handled.
+  An audio sticker (`audioStickerMessage`) reuses the same plumbing:
+  `Content::Sticker` carries `audio`, `DownloadMotion` fetches the sticker's
+  `AudioMessage` from the raw message into the cache, and the sound plays
+  through the voice player at 1x, with no played receipt and no voice run.
 - Individual **Delete for me** uses `Command::DeleteLocal` to send through
   `chat_actions().delete_message_for_me`, removing the local copy only after
   WhatsApp accepts it. `DeleteMessageForMeUpdate` applies deletions from other
@@ -343,8 +353,13 @@ protocol. These notes are for coding agents and new contributors.
   Calls page reads `archive::call_log` per account.
 - Status updates (the Updates page, `src/ui/updates.rs`; the worker's
   `backend/worker/statuses.rs`) are filed in the archive's `statuses` table
-  for their 24 hours, with each post's raw protobuf so its picture can be
-  downloaded again. Posting goes through `client.status()` to the audience
+  for their 24 hours, with each post's raw protobuf so its media can be
+  downloaded again. A picture downloads on arrival; a video only once the
+  viewer reaches its post (`Action::FetchStatusVideo`, asked once per post
+  through `status_videos_asked`), without the automatic size limit. It plays
+  in the card through the shared `video::Player`, owned by the post
+  (`App::video_status`) rather than a chat: `tick_video` stops it once the
+  viewer leaves that post, and it starts by itself once per visit. Posting goes through `client.status()` to the audience
   the phone's synced status privacy names, never a wider one: an unsynced
   audience, a restricted one that resolves to nobody, or a deny list naming
   a privacy id with no known number refuses the post. The viewer marks a

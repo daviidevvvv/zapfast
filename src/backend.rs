@@ -23,8 +23,6 @@ pub(crate) mod sticker_import;
 mod sticker_maker;
 pub(crate) mod sticker_store;
 mod worker;
-#[cfg(any(test, feature = "demo"))]
-pub(crate) use worker::demo_audio_sticker;
 pub use worker::{PINNED_CHATS, PLUS_PINNED_CHATS, host_owned_presence};
 
 /// Result of a deletion request, without protocol errors crossing the bridge.
@@ -616,8 +614,10 @@ pub enum Command {
         sender: String,
         receipts: bool,
     },
-    /// Downloads a status picture again from the post's stored protobuf.
-    RetryStatusImage {
+    /// Downloads a status's picture or video from the post's stored
+    /// protobuf: a video once the viewer shows it, either one again after a
+    /// failure.
+    FetchStatusMedia {
         id: String,
     },
     /// Internal: a status we posted went out, under `session`.
@@ -628,8 +628,8 @@ pub enum Command {
         content: Content,
         background: Option<u32>,
     },
-    /// Internal: a status picture finished downloading, or failed, under
-    /// `session`.
+    /// Internal: a status picture or video finished downloading, or failed,
+    /// under `session`.
     StatusDownloaded {
         session: u64,
         id: String,
@@ -1496,10 +1496,14 @@ pub enum Event {
         paths: Vec<PathBuf>,
         documents: bool,
     },
-    /// Live incoming message for desktop notification.
+    /// Live incoming message, for desktop notification when `notify` and
+    /// for ending its sender's typing state either way.
     Incoming {
         chat: ChatId,
         message: Box<Message>,
+        /// Whether it should raise a notification: unread, and not replayed
+        /// during history sync.
+        notify: bool,
     },
     Contacts(Vec<Contact>),
     /// Message search results with their query, newest first.
