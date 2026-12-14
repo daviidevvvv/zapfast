@@ -175,9 +175,9 @@ pub fn parse_google_model(raw: &str) -> Option<String> {
     if model.is_empty()
         || model.len() > 128
         || !model.starts_with("gemini-")
-        || !model
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.' | b'_'))
+        || !model.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.' | b'_')
+        })
         || model
             .split('-')
             .any(|part| matches!(part, "live" | "tts" | "image" | "embedding"))
@@ -192,7 +192,10 @@ pub fn normalize_google_model(raw: &str) -> String {
 }
 
 pub fn default_google_models() -> Vec<String> {
-    GOOGLE_MODELS.iter().map(|model| (*model).to_owned()).collect()
+    GOOGLE_MODELS
+        .iter()
+        .map(|model| (*model).to_owned())
+        .collect()
 }
 
 /// Preserve the user's order, removing duplicates and unsupported ID shapes.
@@ -1322,7 +1325,11 @@ fn google_catalog_page(body: &str) -> Result<(Vec<String>, Option<String>), Stri
         .filter(|item| {
             item.get("supportedGenerationMethods")
                 .and_then(|methods| methods.as_array())
-                .is_some_and(|methods| methods.iter().any(|method| method.as_str() == Some("generateContent")))
+                .is_some_and(|methods| {
+                    methods
+                        .iter()
+                        .any(|method| method.as_str() == Some("generateContent"))
+                })
         })
         .filter_map(|item| item.get("name").and_then(|name| name.as_str()))
         .filter_map(parse_google_model)
@@ -1345,14 +1352,15 @@ fn fetch_google_catalog(
     let mut next: Option<String> = None;
     let mut seen_tokens = HashSet::new();
     for _ in 0..MAX_GOOGLE_CATALOG_PAGES {
-        let mut request = client
-            .get(GEMINI_BASE_URL)
-            .header("x-goog-api-key", api_key)
-            .query(&[("pageSize", "100")]);
+        let mut url = reqwest::Url::parse(GEMINI_BASE_URL)
+            .map_err(|err| format!("URL Google non valido: {err}"))?;
+        url.query_pairs_mut().append_pair("pageSize", "100");
         if let Some(token) = next.as_deref() {
-            request = request.query(&[("pageToken", token)]);
+            url.query_pairs_mut().append_pair("pageToken", token);
         }
-        let response = request
+        let response = client
+            .get(url)
+            .header("x-goog-api-key", api_key)
             .send()
             .map_err(|err| format!("Connessione Google fallita: {err}"))?;
         let status = response.status();
@@ -2174,12 +2182,17 @@ pub fn ui_google_models_block(
         theme::reveal_focus(&edit);
         let candidate = parse_google_model(&stt.google_model_draft);
         let can_add = models.len() < MAX_GOOGLE_MODELS
-            && candidate.as_ref().is_some_and(|model| !models.contains(model));
+            && candidate
+                .as_ref()
+                .is_some_and(|model| !models.contains(model));
         let enter = edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
         let add = ui
             .add_enabled(can_add, egui::Button::new("Aggiungi"))
             .clicked();
-        if can_add && (add || enter) && let Some(candidate) = candidate {
+        if can_add
+            && (add || enter)
+            && let Some(candidate) = candidate
+        {
             models.push(candidate);
             stt.google_model_draft.clear();
             changed = true;
@@ -2201,13 +2214,22 @@ pub fn ui_google_models_block(
     }
     ui.horizontal_wrapped(|ui| {
         let busy = matches!(stt.google_test, KeyTestState::Testing);
-        ui.add_enabled_ui(!busy && !settings.stt_google_api_key.trim().is_empty(), |ui| {
-            if theme::soft_button(ui, palette, Some(Icon::Refresh), "Aggiorna elenco Google", false)
+        ui.add_enabled_ui(
+            !busy && !settings.stt_google_api_key.trim().is_empty(),
+            |ui| {
+                if theme::soft_button(
+                    ui,
+                    palette,
+                    Some(Icon::Refresh),
+                    "Aggiorna elenco Google",
+                    false,
+                )
                 .clicked()
-            {
-                actions.push(Action::TestSttKey(KeyKind::Google));
-            }
-        });
+                {
+                    actions.push(Action::TestSttKey(KeyKind::Google));
+                }
+            },
+        );
         if theme::soft_button(ui, palette, None, "Ripristina predefiniti", false).clicked() {
             models = default_google_models();
             settings.stt_google_model = AUTO_GOOGLE_MODEL.to_owned();
@@ -2719,7 +2741,10 @@ mod tests {
         );
         assert!(parse_google_model("gemini-transcribe-1?key=x").is_none());
         assert!(parse_google_model("gemini-4-flash-tts").is_none());
-        assert_eq!(configured_google_models(&["invalid".to_owned()]), default_google_models());
+        assert_eq!(
+            configured_google_models(&["invalid".to_owned()]),
+            default_google_models()
+        );
     }
 
     #[test]
@@ -2733,15 +2758,28 @@ mod tests {
 
     #[test]
     fn new_google_transcribe_models_use_audio_only_verbatim_payload() {
-        for model in ["gemini-transcribe-1", "gemini-transcribe-2", "gemini-4-transcribe"] {
+        for model in [
+            "gemini-transcribe-1",
+            "gemini-transcribe-2",
+            "gemini-4-transcribe",
+        ] {
             let payload: serde_json::Value = serde_json::from_slice(
                 &build_google_payload(model, "audio/ogg", "AQID", "it").unwrap(),
             )
             .unwrap();
             assert_eq!(payload["contents"][0]["parts"].as_array().unwrap().len(), 1);
-            assert_eq!(payload["contents"][0]["parts"][0]["inlineData"]["mimeType"], "audio/ogg");
-            assert_eq!(payload["generationConfig"]["audioTranscriptionConfig"]["mode"], "VERBATIM");
-            assert_eq!(payload["generationConfig"]["audioTranscriptionConfig"]["languageCodes"][0], "it-IT");
+            assert_eq!(
+                payload["contents"][0]["parts"][0]["inlineData"]["mimeType"],
+                "audio/ogg"
+            );
+            assert_eq!(
+                payload["generationConfig"]["audioTranscriptionConfig"]["mode"],
+                "VERBATIM"
+            );
+            assert_eq!(
+                payload["generationConfig"]["audioTranscriptionConfig"]["languageCodes"][0],
+                "it-IT"
+            );
         }
     }
 

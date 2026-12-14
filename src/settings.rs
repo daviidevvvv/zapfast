@@ -1164,7 +1164,10 @@ mod tests {
             serde_json::from_str(r#"{"theme":"light","future_field":1}"#).expect("parses");
         assert_eq!(parsed.theme, ThemeChoice::Light);
         assert_eq!(parsed.stt_google_model, crate::stt::AUTO_GOOGLE_MODEL);
-        assert_eq!(parsed.stt_google_models, crate::stt::default_google_models());
+        assert_eq!(
+            parsed.stt_google_models,
+            crate::stt::default_google_models()
+        );
         assert!(parsed.enter_sends);
         assert!(parsed.check_for_updates);
         assert!(!parsed.download_updates_automatically);
