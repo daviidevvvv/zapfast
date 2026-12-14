@@ -515,6 +515,8 @@ fn run() -> eframe::Result<()> {
                         update_receipt: receipt,
                         #[cfg(target_os = "windows")]
                         taskbar: Default::default(),
+                        #[cfg(windows)]
+                        native_focus: windows_input::NativeFocus::new(cc),
                         #[cfg(feature = "demo")]
                         shot,
                         #[cfg(feature = "demo")]
@@ -719,6 +721,8 @@ struct Shell {
     /// This window's unread overlay on its taskbar button.
     #[cfg(target_os = "windows")]
     taskbar: zapfast::notify::Taskbar,
+    #[cfg(windows)]
+    native_focus: windows_input::NativeFocus,
     #[cfg(feature = "demo")]
     shot: Option<Shot>,
     #[cfg(feature = "demo")]
@@ -803,7 +807,10 @@ impl eframe::App for Shell {
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
         #[cfg(windows)]
-        windows_input::restore_at(input);
+        {
+            self.native_focus.reconcile(input);
+            windows_input::restore_at(input);
+        }
 
         self.app.prepare_scroll_input(ctx, input);
 
