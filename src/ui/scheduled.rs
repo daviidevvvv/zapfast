@@ -137,6 +137,10 @@ pub fn manage(app: &mut App, ui: &mut egui::Ui, chat: &str) {
     let account = app.account().id.clone();
     let connected = app.is_connected();
     let now = crate::util::now();
+    // App dereferences to Account; defer mutations until the borrowed rows
+    // have been rendered, so no whole-App mutable borrow overlaps them.
+    let mut confirmation = app.schedule_cancel_confirm.clone();
+    let mut cancel_action = None;
     if let Some(rows) = app.schedule_rows.as_ref() {
         if rows.is_empty() {
             theme::text(ui, tr(locale, "No scheduled messages here", "Nessun invio programmato"), theme::regular(13.5), palette.dim);
@@ -171,18 +175,18 @@ pub fn manage(app: &mut App, ui: &mut egui::Ui, chat: &str) {
                         theme::text(ui, &row.text, theme::regular(13.5), palette.text);
                         if row.state.can_cancel() && row.at > now {
                             ui.add_enabled_ui(!pending && connected, |ui| {
-                                let confirming = app.schedule_cancel_confirm.as_deref() == Some(row.key_id.as_str());
+                                let confirming = confirmation.as_deref() == Some(row.key_id.as_str());
                                 if confirming {
                                     if theme::pill_button(ui, &palette, tr(locale, "Confirm cancellation", "Conferma annullamento"), false).clicked() {
-                                        app.actions.push(Action::CancelSchedule {
+                                        cancel_action = Some(Action::CancelSchedule {
                                             account: account.clone(), chat: chat.to_owned(), key_id: row.key_id.clone(),
                                         });
                                     }
                                     if theme::soft_button(ui, &palette, None, tr(locale, "Keep message", "Mantieni messaggio"), false).clicked() {
-                                        app.schedule_cancel_confirm = None;
+                                        confirmation = None;
                                     }
                                 } else if theme::soft_button(ui, &palette, None, tr(locale, "Cancel send", "Annulla invio"), false).clicked() {
-                                    app.schedule_cancel_confirm = Some(row.key_id.clone());
+                                    confirmation = Some(row.key_id.clone());
                                 }
                             });
                         }
@@ -191,6 +195,10 @@ pub fn manage(app: &mut App, ui: &mut egui::Ui, chat: &str) {
             });
     } else if app.schedule_list_error.is_none() {
         ui.spinner();
+    }
+    app.schedule_cancel_confirm = confirmation;
+    if let Some(action) = cancel_action {
+        app.actions.push(action);
     }
     if theme::soft_button(ui, &palette, None, tr(locale, "Close", "Chiudi"), false).clicked() {
         app.actions.push(Action::CloseDialog);

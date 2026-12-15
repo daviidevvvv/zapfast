@@ -7865,7 +7865,7 @@ dependencies = [
 [[package]]
 name = "wacore"
 version = "0.8.0"
-source = "git+https://github.com/oxidezap/whatsapp-rust?rev=8d17998a49e08ffbc3d7ff24ba0df88819928572#8d17998a49e08ffbc3d7ff24ba0df88819928572"
+source = "git+https://github.com/oxidezap/whatsapp-rust?rev=29ac459e06cabb8f50ae2f947e510b8f3d69c63a#29ac459e06cabb8f50ae2f947e510b8f3d69c63a"
 dependencies = [
  "aes 0.9.3",
  "aes-gcm",
@@ -7911,7 +7911,7 @@ dependencies = [
 [[package]]
 name = "wacore-appstate"
 version = "0.8.0"
-source = "git+https://github.com/oxidezap/whatsapp-rust?rev=8d17998a49e08ffbc3d7ff24ba0df88819928572#8d17998a49e08ffbc3d7ff24ba0df88819928572"
+source = "git+https://github.com/oxidezap/whatsapp-rust?rev=29ac459e06cabb8f50ae2f947e510b8f3d69c63a#29ac459e06cabb8f50ae2f947e510b8f3d69c63a"
 dependencies = [
  "hex",
  "hkdf",
@@ -7931,7 +7931,7 @@ dependencies = [
 [[package]]
 name = "wacore-binary"
 version = "0.8.0"
-source = "git+https://github.com/oxidezap/whatsapp-rust?rev=8d17998a49e08ffbc3d7ff24ba0df88819928572#8d17998a49e08ffbc3d7ff24ba0df88819928572"
+source = "git+https://github.com/oxidezap/whatsapp-rust?rev=29ac459e06cabb8f50ae2f947e510b8f3d69c63a#29ac459e06cabb8f50ae2f947e510b8f3d69c63a"
 dependencies = [
  "bytes",
  "compact_str",
@@ -7950,7 +7950,7 @@ dependencies = [
 [[package]]
 name = "wacore-derive"
 version = "0.8.0"
-source = "git+https://github.com/oxidezap/whatsapp-rust?rev=8d17998a49e08ffbc3d7ff24ba0df88819928572#8d17998a49e08ffbc3d7ff24ba0df88819928572"
+source = "git+https://github.com/oxidezap/whatsapp-rust?rev=29ac459e06cabb8f50ae2f947e510b8f3d69c63a#29ac459e06cabb8f50ae2f947e510b8f3d69c63a"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7961,7 +7961,7 @@ dependencies = [
 [[package]]
 name = "wacore-libsignal"
 version = "0.8.0"
-source = "git+https://github.com/oxidezap/whatsapp-rust?rev=8d17998a49e08ffbc3d7ff24ba0df88819928572#8d17998a49e08ffbc3d7ff24ba0df88819928572"
+source = "git+https://github.com/oxidezap/whatsapp-rust?rev=29ac459e06cabb8f50ae2f947e510b8f3d69c63a#29ac459e06cabb8f50ae2f947e510b8f3d69c63a"
 dependencies = [
  "aes 0.9.3",
  "aes-gcm",
@@ -7990,7 +7990,7 @@ dependencies = [
 [[package]]
 name = "wacore-noise"
 version = "0.8.0"
-source = "git+https://github.com/oxidezap/whatsapp-rust?rev=8d17998a49e08ffbc3d7ff24ba0df88819928572#8d17998a49e08ffbc3d7ff24ba0df88819928572"
+source = "git+https://github.com/oxidezap/whatsapp-rust?rev=29ac459e06cabb8f50ae2f947e510b8f3d69c63a#29ac459e06cabb8f50ae2f947e510b8f3d69c63a"
 dependencies = [
  "bytes",
  "hkdf",
@@ -8026,7 +8026,7 @@ dependencies = [
 [[package]]
 name = "waproto"
 version = "0.8.0"
-source = "git+https://github.com/oxidezap/whatsapp-rust?rev=8d17998a49e08ffbc3d7ff24ba0df88819928572#8d17998a49e08ffbc3d7ff24ba0df88819928572"
+source = "git+https://github.com/oxidezap/whatsapp-rust?rev=29ac459e06cabb8f50ae2f947e510b8f3d69c63a#29ac459e06cabb8f50ae2f947e510b8f3d69c63a"
 dependencies = [
  "bytes",
  "hashbrown 0.17.1",
@@ -8433,7 +8433,7 @@ dependencies = [
 [[package]]
 name = "whatsapp-rust"
 version = "0.8.0"
-source = "git+https://github.com/oxidezap/whatsapp-rust?rev=8d17998a49e08ffbc3d7ff24ba0df88819928572#8d17998a49e08ffbc3d7ff24ba0df88819928572"
+source = "git+https://github.com/oxidezap/whatsapp-rust?rev=29ac459e06cabb8f50ae2f947e510b8f3d69c63a#29ac459e06cabb8f50ae2f947e510b8f3d69c63a"
 dependencies = [
  "async-channel",
  "async-lock",
@@ -8478,7 +8478,7 @@ dependencies = [
 [[package]]
 name = "whatsapp-rust-sqlite-storage"
 version = "0.8.0"
-source = "git+https://github.com/oxidezap/whatsapp-rust?rev=8d17998a49e08ffbc3d7ff24ba0df88819928572#8d17998a49e08ffbc3d7ff24ba0df88819928572"
+source = "git+https://github.com/oxidezap/whatsapp-rust?rev=29ac459e06cabb8f50ae2f947e510b8f3d69c63a#29ac459e06cabb8f50ae2f947e510b8f3d69c63a"
 dependencies = [
  "async-trait",
  "bytes",
@@ -8498,7 +8498,7 @@ dependencies = [
 [[package]]
 name = "whatsapp-rust-tokio-transport"
 version = "0.8.0"
-source = "git+https://github.com/oxidezap/whatsapp-rust?rev=8d17998a49e08ffbc3d7ff24ba0df88819928572#8d17998a49e08ffbc3d7ff24ba0df88819928572"
+source = "git+https://github.com/oxidezap/whatsapp-rust?rev=29ac459e06cabb8f50ae2f947e510b8f3d69c63a#29ac459e06cabb8f50ae2f947e510b8f3d69c63a"
 dependencies = [
  "async-channel",
  "async-trait",
@@ -8518,7 +8518,7 @@ dependencies = [
 [[package]]
 name = "whatsapp-rust-ureq-http-client"
 version = "0.8.0"
-source = "git+https://github.com/oxidezap/whatsapp-rust?rev=8d17998a49e08ffbc3d7ff24ba0df88819928572#8d17998a49e08ffbc3d7ff24ba0df88819928572"
+source = "git+https://github.com/oxidezap/whatsapp-rust?rev=29ac459e06cabb8f50ae2f947e510b8f3d69c63a#29ac459e06cabb8f50ae2f947e510b8f3d69c63a"
 dependencies = [
  "async-trait",
  "rustls",
