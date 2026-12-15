@@ -1540,6 +1540,7 @@ pub async fn run(
             _ = tick.tick() => {
                 worker.watch_link();
                 worker.reveal_unconfirmed_after_grace();
+                worker.pump_schedule_reveals();
                 worker.settle_presence();
                 worker.refresh_legacy_preferences();
                 worker.expire_older_requests();
@@ -5028,6 +5029,7 @@ impl Worker {
                 ));
             }
             E::ScheduledMessagePosted(posted) => self.schedule_posted(posted),
+            E::ScheduledMessageRevealed(revealed) => self.schedule_revealed(revealed),
             E::Messages(batch) => {
                 for inbound in batch.messages.iter() {
                     self.resolve_lid_chat(&inbound.info.source.chat).await;
@@ -5953,6 +5955,10 @@ impl Worker {
 
     fn ingest(&mut self, message: &Arc<wa::Message>, info: &MessageInfo) {
         self.learn_source(&info.source);
+        if scheduled::is_sealed(message) {
+            self.receive_scheduled(message, info);
+            return;
+        }
         if info.source.chat.is_status_broadcast() {
             self.ingest_status(message, info);
             return;
@@ -6065,6 +6071,9 @@ impl Worker {
                 return;
             };
             match protocol.r#type {
+                Some(Type::MESSAGE_UNSCHEDULE) => {
+                    self.receive_unschedule(&chat, &target, &sender, from_me, protocol);
+                }
                 Some(Type::REVOKE) => {
                     let old = self.archive.message(&chat, &target).ok().flatten();
                     // A late answer to an edit sent from here must not
@@ -14627,6 +14636,11 @@ fn classify(message: &wa::Message) -> Option<Content> {
 
 /// [`classify`] for a message with its wrappers already removed.
 fn classify_base(base: &wa::Message) -> Option<Content> {
+    // History and quoted bodies must not display a conditional envelope as
+    // an ordinary message, even if it includes other protobuf fields.
+    if scheduled::is_sealed(base) {
+        return None;
+    }
     if let Some(inner) = bot_replies::invoked(base) {
         return classify_base(inner);
     }

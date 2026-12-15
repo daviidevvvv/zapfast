@@ -2,10 +2,137 @@
 //! Persist the prepared reference and reveal key before authorizing a write.
 
 use super::*;
-use crate::scheduling::{self, Record, State, Summary};
+use crate::scheduling::{self, ReceivedEnvelope, Record, State, Summary};
+use whatsapp_rust::wacore::scheduled::ScheduledMessage;
+
+pub(super) fn is_sealed(message: &wa::Message) -> bool {
+    use wa::message::conditional_reveal_message::ConditionalRevealMessageType;
+    message.base_message().conditional_reveal_message.as_option().is_some_and(|reveal|
+        reveal.conditional_reveal_message_type == Some(ConditionalRevealMessageType::SCHEDULED_MESSAGE))
+}
 use whatsapp_rust::features::{ScheduledAcknowledgement, ScheduledError};
 
 impl Worker {
+    /// Persist only the encrypted body and routing metadata. A key attached
+    /// to a sender's own metadata is NOT a recipient-side release.
+    pub(super) fn receive_scheduled(&mut self, message: &wa::Message, info: &MessageInfo) {
+        let Some(sealed) = ScheduledMessage::from_message(message) else { return; };
+        let Some(chat) = self.message_chat(info) else { return; };
+        if !scheduling::supported_chat(&chat) { return; }
+        let sender = if info.source.is_from_me { self.me() } else { self.canonical(&info.source.sender) };
+        let meta = info.meta_info.as_ref().and_then(|meta| meta.scheduled.as_deref());
+        if meta.is_some_and(|meta| meta.reveal_key_id.as_str() != sealed.reveal_key_id()) {
+            return;
+        }
+        let raw = message.encode_to_vec();
+        if raw.len() > 4 * 1024 * 1024 || sealed.reveal_key_id().len() > 256 { return; }
+        let key_id = sealed.reveal_key_id().to_owned();
+        let envelope = ReceivedEnvelope {
+            key_id: key_id.clone(), chat, sender,
+            message_id: info.id.to_string(), from_me: info.source.is_from_me,
+            push_name: info.push_name.to_string(),
+            at: meta.and_then(|meta| i64::try_from(meta.scheduled_at).ok()).filter(|at| *at > 0),
+            raw,
+        };
+        match self.archive.hold_received_schedule(&envelope) {
+            Ok(_) => self.file_released_schedule(&key_id),
+            Err(error) => log::warn!("could not retain scheduled envelope: {error}"),
+        }
+    }
+
+    pub(super) fn schedule_revealed(&mut self, revealed: &wa_events::ScheduledMessageRevealed) {
+        let key_id = revealed.reveal_key_id.as_str();
+        if key_id.is_empty() || key_id.len() > 256 { return; }
+        let chat = revealed.chat.as_ref().map(|chat| self.canonical(chat));
+        let at = revealed.scheduled_at.and_then(|at| i64::try_from(at).ok()).filter(|at| *at > 0);
+        match self.archive.hold_schedule_reveal(key_id, chat.as_deref(), at, crate::util::now(), revealed.reveal_key.as_bytes()) {
+            Ok(()) => self.file_released_schedule(key_id),
+            Err(error) => log::warn!("could not retain schedule release: {error}"),
+        }
+    }
+
+    /// Reuse the worker's existing housekeeping tick for restart and early
+    /// release recovery. No new timer, thread or local outgoing send.
+    pub(super) fn pump_schedule_reveals(&mut self) {
+        if !self.privacy_ready { return; }
+        if let Ok(keys) = self.archive.ready_schedule_keys(crate::util::now()) {
+            for key in keys {
+                self.file_released_schedule(&key);
+            }
+        }
+    }
+
+    fn file_released_schedule(&mut self, key_id: &str) {
+        if !self.privacy_ready { return; }
+        let now = crate::util::now();
+        let Ok(Some(released)) = self.archive.released_schedule(key_id, now) else { return; };
+        let envelope = &released.envelope;
+        let chat = self.canonical_str(&envelope.chat);
+        let id = &envelope.message_id;
+        let already_filed = self.archive.message(&chat, id).ok().flatten().is_some_and(|row| !row.content.is_placeholder());
+        if already_filed || self.predates_removal(&chat, released.at) || self.message_was_removed(&chat, id) {
+            let _ = self.archive.finish_received_schedule(key_id, now);
+            return;
+        }
+        let opened = wa::Message::decode_from_slice(&envelope.raw).ok()
+            .and_then(|sealed| ScheduledMessage::from_message(&sealed)
+                .filter(|sealed| sealed.reveal_key_id() == key_id)
+                .and_then(|sealed| sealed.open(&released.key).ok()));
+        let Some(message) = opened else {
+            // The SDK authenticates the ciphertext. Never display invalid
+            // data or attempt to interpret it by another method.
+            log::warn!("scheduled envelope did not authenticate");
+            let _ = self.archive.finish_received_schedule(key_id, now);
+            return;
+        };
+        let Some(content) = classify(&message) else {
+            let _ = self.archive.finish_received_schedule(key_id, now);
+            return;
+        };
+        // Accept ordinary message bodies only; don't route decrypted
+        // schedule content through the protocol command dispatch path.
+        if !matches!(&content, Content::Text { .. } | Content::Image { .. } | Content::Video { .. }) {
+            let _ = self.archive.finish_received_schedule(key_id, now);
+            return;
+        }
+        let base = message.base_message();
+        let row = Message {
+            id: id.clone(), chat: chat.clone(), sender: self.canonical_str(&envelope.sender),
+            sender_name: (!envelope.from_me && !envelope.push_name.is_empty()).then(|| envelope.push_name.clone()),
+            from_me: envelope.from_me, timestamp: released.at, content,
+            status: if envelope.from_me { Delivery::Sent } else { Delivery::None },
+            delivered_at: None, read_at: None, quoted: self.quoted_of(base), reactions: Vec::new(),
+            history_order: None, edited: false,
+            mentions: self.mentions_of(&recorded_mention_ids(base)),
+            forwarded: forwarded_of(base), thumbnail: thumbnail_of(base),
+        };
+        self.archive_message(row, Some(message.encode_to_vec()), Some(&envelope.push_name), false);
+        // Keep the sealed pair for retry on a failed SQLite write. Do not
+        // emit another message after the normal archive has accepted its ID.
+        if self.archive.message(&chat, id).ok().flatten().is_some_and(|row| !row.content.is_placeholder()) {
+            let _ = self.archive.finish_received_schedule(key_id, now);
+        }
+    }
+
+    pub(super) fn receive_unschedule(
+        &mut self, chat: &str, id: &str, sender: &str, from_me: bool,
+        protocol: &wa::message::ProtocolMessage,
+    ) {
+        let Some(target) = protocol.key.as_option() else { return; };
+        if target.remote_jid.as_deref().is_some_and(|target| self.canonical_str(target) != chat)
+            || target.participant.as_deref().is_some_and(|author| self.canonical_str(author) != sender) {
+            return;
+        }
+        let now = crate::util::now();
+        if let Err(error) = self.archive.cancel_received_schedule(chat, id, sender, now) {
+            log::warn!("could not reconcile scheduled cancellation: {error}");
+            return;
+        }
+        if from_me && matches!(self.archive.cancel_schedule_from_device(chat, id), Ok(true)) {
+            self.load_schedules(chat);
+        }
+    }
+
     pub(super) fn schedule_finished(&self, request: u64, chat: &str, result: Result<State, String>) {
         self.emit(Event::ScheduleFinished { request, chat: chat.to_owned(), result });
     }

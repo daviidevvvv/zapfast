@@ -134,6 +134,27 @@ impl fmt::Debug for Record {
     }
 }
 
+/// A conditional envelope is never inserted into the visible message table
+/// before the server releases it. Its ciphertext remains account-local.
+pub(crate) struct ReceivedEnvelope {
+    pub key_id: String,
+    pub chat: String,
+    pub sender: String,
+    pub message_id: String,
+    pub from_me: bool,
+    pub push_name: String,
+    pub at: Option<i64>,
+    pub raw: Vec<u8>,
+}
+
+/// A server release matched to a retained envelope. The SDK key zeroizes
+/// itself on drop and is never exposed to the UI.
+pub(crate) struct ReleasedEnvelope {
+    pub envelope: ReceivedEnvelope,
+    pub at: i64,
+    pub key: whatsapp_rust::wacore::scheduled::ScheduledRevealKey,
+}
+
 /// A user-composed one-off message. The original composer is only cleared
 /// after the server accepts the schedule or a durable uncertain record exists.
 pub struct Form {

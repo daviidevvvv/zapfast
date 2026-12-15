@@ -1,7 +1,7 @@
 //! Durable native schedules. All rows use the account's encrypted archive.
 
 use super::{Archive, Result};
-use crate::scheduling::{Record, State, Summary};
+use crate::scheduling::{ReceivedEnvelope, ReleasedEnvelope, Record, State, Summary};
 use rusqlite::{OptionalExtension, Row, params};
 
 pub(super) const SCHEMA: &str = "
@@ -20,6 +20,31 @@ pub(super) const SCHEMA: &str = "
     );
     CREATE INDEX IF NOT EXISTS native_schedules_chat_at
         ON native_schedules(chat, scheduled_at);
+    CREATE TABLE IF NOT EXISTS native_schedule_inbox (
+        key_id TEXT PRIMARY KEY NOT NULL,
+        chat TEXT NOT NULL,
+        sender TEXT NOT NULL,
+        message_id TEXT NOT NULL,
+        from_me INTEGER NOT NULL,
+        push_name TEXT NOT NULL,
+        scheduled_at INTEGER,
+        raw BLOB NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS native_schedule_inbox_target
+        ON native_schedule_inbox(chat, message_id, sender);
+    CREATE TABLE IF NOT EXISTS native_schedule_reveals (
+        key_id TEXT PRIMARY KEY NOT NULL,
+        chat TEXT,
+        scheduled_at INTEGER,
+        received_at INTEGER NOT NULL,
+        reveal_key BLOB CHECK(reveal_key IS NULL OR length(reveal_key) = 32)
+    );
+    CREATE TABLE IF NOT EXISTS native_schedule_unscheduled (
+        chat TEXT NOT NULL,
+        message_id TEXT NOT NULL,
+        sender TEXT NOT NULL,
+        PRIMARY KEY(chat, message_id, sender)
+    );
 ";
 
 fn summary(row: &Row<'_>) -> rusqlite::Result<Summary> {
@@ -35,6 +60,126 @@ fn summary(row: &Row<'_>) -> rusqlite::Result<Summary> {
 }
 
 impl Archive {
+    /// Keep a sealed message away from normal chat, search and notification
+    /// code. A release/cancellation tombstone prevents old replays reviving it.
+    pub(crate) fn hold_received_schedule(&self, envelope: &ReceivedEnvelope) -> Result<bool> {
+        self.connection.execute(
+            "INSERT OR IGNORE INTO native_schedule_inbox
+                (key_id, chat, sender, message_id, from_me, push_name, scheduled_at, raw)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
+             WHERE NOT EXISTS (SELECT 1 FROM native_schedule_reveals WHERE key_id = ?1 AND reveal_key IS NULL)
+               AND NOT EXISTS (SELECT 1 FROM native_schedule_unscheduled WHERE chat = ?2 AND message_id = ?4 AND sender = ?3)",
+            params![envelope.key_id, envelope.chat, envelope.sender, envelope.message_id,
+                envelope.from_me, envelope.push_name, envelope.at, envelope.raw],
+        ).map(|changed| changed != 0)
+    }
+
+    /// The release may arrive before the encrypted message. A duplicate
+    /// cannot overwrite a previously consumed key or its original metadata.
+    pub(crate) fn hold_schedule_reveal(
+        &self, key_id: &str, chat: Option<&str>, at: Option<i64>, received_at: i64, key: &[u8; 32],
+    ) -> Result<()> {
+        self.connection.execute(
+            "INSERT OR IGNORE INTO native_schedule_reveals
+             (key_id, chat, scheduled_at, received_at, reveal_key) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![key_id, chat, at, received_at, key.as_slice()],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn ready_schedule_keys(&self, now: i64) -> Result<Vec<String>> {
+        let mut stmt = self.connection.prepare(
+            "SELECT e.key_id FROM native_schedule_inbox e JOIN native_schedule_reveals r USING(key_id)
+             WHERE r.reveal_key IS NOT NULL AND COALESCE(e.scheduled_at, 0) <= ?1
+               AND COALESCE(r.scheduled_at, 0) <= ?1
+               AND (r.chat IS NULL OR r.chat = e.chat)
+               AND (r.scheduled_at IS NULL OR e.scheduled_at IS NULL OR r.scheduled_at = e.scheduled_at)
+             ORDER BY r.received_at, e.key_id LIMIT 32",
+        )?;
+        let rows = stmt.query_map([now], |row| row.get(0))?;
+        rows.collect()
+    }
+
+    pub(crate) fn released_schedule(&self, key_id: &str, now: i64) -> Result<Option<ReleasedEnvelope>> {
+        self.connection.query_row(
+            "SELECT e.key_id, e.chat, e.sender, e.message_id, e.from_me, e.push_name,
+                    e.scheduled_at, e.raw, COALESCE(e.scheduled_at, r.scheduled_at, r.received_at), r.reveal_key
+             FROM native_schedule_inbox e JOIN native_schedule_reveals r USING(key_id)
+             WHERE e.key_id = ?1 AND r.reveal_key IS NOT NULL
+               AND COALESCE(e.scheduled_at, 0) <= ?2 AND COALESCE(r.scheduled_at, 0) <= ?2
+               AND (r.chat IS NULL OR r.chat = e.chat)
+               AND (r.scheduled_at IS NULL OR e.scheduled_at IS NULL OR r.scheduled_at = e.scheduled_at)",
+            params![key_id, now],
+            |row| {
+                let key = zeroize::Zeroizing::new(row.get::<_, Vec<u8>>(9)?);
+                let key = key.as_slice().try_into().map_err(|_| rusqlite::Error::InvalidColumnType(
+                    9, "reveal_key".into(), rusqlite::types::Type::Blob,
+                ))?;
+                Ok(ReleasedEnvelope {
+                    envelope: ReceivedEnvelope {
+                        key_id: row.get(0)?, chat: row.get(1)?, sender: row.get(2)?,
+                        message_id: row.get(3)?, from_me: row.get(4)?, push_name: row.get(5)?,
+                        at: row.get(6)?, raw: row.get(7)?,
+                    },
+                    at: row.get(8)?,
+                    key: whatsapp_rust::wacore::scheduled::ScheduledRevealKey::from_bytes(key),
+                })
+            },
+        ).optional()
+    }
+
+    /// Leave only an opaque identifier after successful delivery (or a
+    /// cancelled/malformed envelope); forget ciphertext and reveal key.
+    pub(crate) fn finish_received_schedule(&self, key_id: &str, now: i64) -> Result<()> {
+        let batch = super::Batch::begin(&self.connection)?;
+        self.connection.execute(
+            "INSERT OR IGNORE INTO native_schedule_reveals (key_id, received_at) VALUES (?1, ?2)",
+            params![key_id, now],
+        )?;
+        self.connection.execute(
+            "UPDATE native_schedule_reveals SET reveal_key = NULL, chat = NULL, scheduled_at = NULL WHERE key_id = ?1",
+            [key_id],
+        )?;
+        self.connection.execute("DELETE FROM native_schedule_inbox WHERE key_id = ?1", [key_id])?;
+        batch.commit()?;
+        Ok(())
+    }
+
+    /// Only a protocol cancellation from the same chat and author is allowed
+    /// to remove the pending envelope. Record even an out-of-order cancellation.
+    pub(crate) fn cancel_received_schedule(&self, chat: &str, id: &str, sender: &str, now: i64) -> Result<()> {
+        let batch = super::Batch::begin(&self.connection)?;
+        self.connection.execute(
+            "INSERT OR IGNORE INTO native_schedule_unscheduled(chat, message_id, sender) VALUES (?1, ?2, ?3)",
+            params![chat, id, sender],
+        )?;
+        self.connection.execute(
+            "INSERT OR IGNORE INTO native_schedule_reveals (key_id, received_at)
+             SELECT key_id, ?4 FROM native_schedule_inbox WHERE chat = ?1 AND message_id = ?2 AND sender = ?3",
+            params![chat, id, sender, now],
+        )?;
+        self.connection.execute(
+            "UPDATE native_schedule_reveals SET reveal_key = NULL, chat = NULL, scheduled_at = NULL
+             WHERE key_id IN (SELECT key_id FROM native_schedule_inbox WHERE chat = ?1 AND message_id = ?2 AND sender = ?3)",
+            params![chat, id, sender],
+        )?;
+        self.connection.execute(
+            "DELETE FROM native_schedule_inbox WHERE chat = ?1 AND message_id = ?2 AND sender = ?3",
+            params![chat, id, sender],
+        )?;
+        batch.commit()?;
+        Ok(())
+    }
+
+    /// An own-device cancellation can reconcile an existing outgoing row.
+    /// Positive post events are stronger and must not be overwritten.
+    pub(crate) fn cancel_schedule_from_device(&self, chat: &str, id: &str) -> Result<bool> {
+        self.connection.execute(
+            "UPDATE native_schedules SET state = ?3 WHERE chat = ?1 AND message_id = ?2 AND state IN (0,1,2,3,4)",
+            params![chat, id, State::Cancelled.code()],
+        ).map(|changed| changed != 0)
+    }
+
     /// Insert before the first network write. A collision is not a retry.
     pub(crate) fn insert_schedule(&self, record: &Record) -> Result<()> {
         self.connection.execute(
@@ -193,6 +338,56 @@ mod tests {
         assert_eq!(stored.envelope, vec![1, 2, 3]);
         a.clear().unwrap();
         assert!(a.schedule_record("k1").unwrap().is_none());
+    }
+
+    fn incoming() -> ReceivedEnvelope {
+        ReceivedEnvelope {
+            key_id: "release".into(), chat: "1@lid".into(), sender: "1@lid".into(),
+            message_id: "message".into(), from_me: false, push_name: String::new(),
+            at: Some(200), raw: vec![1, 2, 3],
+        }
+    }
+
+    #[test]
+    fn release_waits_for_both_parts_and_due_time_in_either_order() {
+        for reverse in [false, true] {
+            let a = Archive::in_memory().unwrap();
+            let b = Archive::in_memory().unwrap();
+            if reverse {
+                a.hold_schedule_reveal("release", Some("1@lid"), Some(200), 100, &[9; 32]).unwrap();
+                assert!(a.released_schedule("release", 200).unwrap().is_none());
+                a.hold_received_schedule(&incoming()).unwrap();
+            } else {
+                a.hold_received_schedule(&incoming()).unwrap();
+                assert!(a.released_schedule("release", 200).unwrap().is_none());
+                a.hold_schedule_reveal("release", Some("1@lid"), Some(200), 100, &[9; 32]).unwrap();
+            }
+            assert!(a.released_schedule("release", 199).unwrap().is_none());
+            assert!(b.released_schedule("release", 200).unwrap().is_none());
+            assert_eq!(a.ready_schedule_keys(200).unwrap(), vec!["release"]);
+            assert_eq!(a.released_schedule("release", 200).unwrap().unwrap().key.as_bytes(), &[9; 32]);
+            a.finish_received_schedule("release", 200).unwrap();
+            assert!(!a.hold_received_schedule(&incoming()).unwrap());
+            a.hold_schedule_reveal("release", None, None, 201, &[9; 32]).unwrap();
+            assert!(a.ready_schedule_keys(201).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn mismatched_chat_and_cancelled_envelopes_are_never_released() {
+        let a = Archive::in_memory().unwrap();
+        a.hold_received_schedule(&incoming()).unwrap();
+        a.hold_schedule_reveal("release", Some("2@lid"), Some(200), 200, &[9; 32]).unwrap();
+        assert!(a.ready_schedule_keys(200).unwrap().is_empty());
+        a.cancel_received_schedule("1@lid", "message", "2@lid", 100).unwrap();
+        // Another sender cannot cancel the actual pending envelope.
+        a.cancel_received_schedule("1@lid", "message", "1@lid", 100).unwrap();
+        assert!(!a.hold_received_schedule(&incoming()).unwrap());
+        let b = Archive::in_memory().unwrap();
+        b.cancel_received_schedule("1@lid", "message", "1@lid", 100).unwrap();
+        assert!(!b.hold_received_schedule(&incoming()).unwrap());
+        b.clear().unwrap();
+        assert!(b.hold_received_schedule(&incoming()).unwrap());
     }
 
     #[test]
