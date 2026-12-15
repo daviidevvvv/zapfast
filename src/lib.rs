@@ -51,6 +51,7 @@ pub mod privacy;
 pub mod proxy;
 pub mod qr;
 pub mod safety;
+pub mod scheduling;
 pub mod settings;
 pub mod single_instance;
 pub mod sticker_meta;
