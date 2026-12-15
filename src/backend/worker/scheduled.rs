@@ -60,6 +60,7 @@ impl Worker {
             let record = Record {
                 summary: Summary { key_id: key_id.clone(), chat: chat.clone(), at, text, state: State::Publishing },
                 wire_chat: jid.to_string(),
+                wire_author: None,
                 message_id,
                 reveal_key: *prepared.reveal_key().as_bytes(),
                 envelope: prepared.envelope().encode_to_vec(),
@@ -72,14 +73,19 @@ impl Worker {
             }
 
             // Do not retry an indeterminate write on reconnect or restart.
+            let mut wire_author = None;
             let (to, error) = match prepared.publish().await {
-                Ok(result) => match result.acknowledgement {
+                Ok(result) => {
+                    wire_author = result.message_ref().ok()
+                        .and_then(|reference| reference.sender().map(ToString::to_string));
+                    match result.acknowledgement {
                     ScheduledAcknowledgement::Accepted => (State::Scheduled, None),
                     ScheduledAcknowledgement::Rejected { code } => (
                         State::Rejected, Some(format!("WhatsApp rejected the schedule ({code})")),
                     ),
                     _ => (State::Uncertain, None),
-                },
+                    }
+                }
                 Err(error @ (ScheduledError::Disabled
                     | ScheduledError::MediaDisabled
                     | ScheduledError::OutsideWindow { .. }
@@ -88,36 +94,38 @@ impl Worker {
                 Err(_) => (State::Uncertain, None),
             };
             let _ = commands.send(Command::ScheduleSettled {
-                session, request, chat, key_id, from: State::Publishing, to, error,
+                session, request, chat, key_id, from: State::Publishing, to, error, wire_author,
             });
         });
     }
 
     pub(super) fn schedule_prepared(
-        &self, session: u64, request: u64, record: Record,
+        &self, session: u64, request: u64, mut record: Record,
         proceed: tokio::sync::oneshot::Sender<bool>,
     ) {
         if session != self.account_session {
             let _ = proceed.send(false);
             return;
         }
-        let chat = &record.summary.chat;
-        if !self.destination_writable(chat) || self.connected_client().is_none() {
+        let chat = record.summary.chat.clone();
+        let canonical = self.canonical_str(&chat);
+        if !self.destination_writable(&canonical) || self.connected_client().is_none() {
             let _ = proceed.send(false);
-            self.schedule_finished(request, chat, Err("Chat is no longer available for sending".into()));
+            self.schedule_finished(request, &chat, Err("Chat is no longer available for sending".into()));
             return;
         }
+        record.summary.chat = canonical;
         if let Err(error) = self.archive.insert_schedule(&record) {
             log::warn!("could not persist native schedule: {error}");
             let _ = proceed.send(false);
-            self.schedule_finished(request, chat, Err("Could not save the schedule; nothing was sent".into()));
+            self.schedule_finished(request, &chat, Err("Could not save the schedule; nothing was sent".into()));
             return;
         }
         if proceed.send(true).is_err() {
             let _ = self.archive.transition_schedule(&record.summary.key_id, State::Publishing, State::Rejected);
-            self.schedule_finished(request, chat, Err("Schedule publication was interrupted".into()));
+            self.schedule_finished(request, &chat, Err("Schedule publication was interrupted".into()));
         }
-        self.load_schedules(chat);
+        self.load_schedules(&chat);
     }
 
     pub(super) fn cancel_schedule(&mut self, request: u64, chat: ChatId, key_id: String) {
@@ -144,6 +152,11 @@ impl Worker {
             self.schedule_finished(request, &chat, Err("Invalid scheduled message reference".into()));
             return;
         };
+        let author = record.wire_author.as_deref().and_then(Self::jid_of);
+        if jid.is_group() && author.is_none() {
+            self.schedule_finished(request, &chat, Err("Original group author unavailable; verify and cancel on your phone.".into()));
+            return;
+        }
         let previous = record.summary.state;
         if !matches!(self.archive.transition_schedule(&key_id, previous, State::Cancelling), Ok(true)) {
             self.schedule_finished(request, &chat, Err("The scheduled message changed; refresh the list".into()));
@@ -153,7 +166,7 @@ impl Worker {
         let session = self.account_session;
         let commands = self.commands.clone();
         tokio::spawn(async move {
-            let (to, error) = match whatsapp_rust::MessageRef::new(&jid, message_id, None, true) {
+            let (to, error) = match whatsapp_rust::MessageRef::new(&jid, message_id, author.as_ref(), true) {
                 Ok(target) => match client.scheduled().unschedule(&target, &key_id).await {
                     Ok(result) => match result.acknowledgement {
                         ScheduledAcknowledgement::Accepted => (State::Cancelled, None),
@@ -165,16 +178,22 @@ impl Worker {
                 Err(error) => (previous, Some(error.to_string())),
             };
             let _ = commands.send(Command::ScheduleSettled {
-                session, request, chat, key_id, from: State::Cancelling, to, error,
+                session, request, chat, key_id, from: State::Cancelling, to, error, wire_author: None,
             });
         });
     }
 
     pub(super) fn schedule_settled(
         &self, request: u64, chat: &str, key_id: &str,
-        from: State, to: State, error: Option<String>,
+        from: State, to: State, error: Option<String>, wire_author: Option<&str>,
     ) {
-        let result = match self.archive.transition_schedule(key_id, from, to) {
+        // Retry only the local compare-and-set, never the network operation.
+        let write = self.archive.settle_schedule_with_author(key_id, from, to, wire_author)
+            .or_else(|first| {
+                log::warn!("retrying local schedule settlement: {first}");
+                self.archive.settle_schedule_with_author(key_id, from, to, wire_author)
+            });
+        let result = match write {
             Ok(true) => {
                 if let Some(error) = error { Err(error) } else { Ok(to) }
             }

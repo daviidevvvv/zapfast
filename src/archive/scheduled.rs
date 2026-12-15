@@ -9,6 +9,7 @@ pub(super) const SCHEMA: &str = "
         key_id TEXT PRIMARY KEY NOT NULL,
         chat TEXT NOT NULL,
         wire_chat TEXT NOT NULL,
+        wire_author TEXT,
         message_id TEXT NOT NULL,
         scheduled_at INTEGER NOT NULL,
         text TEXT NOT NULL,
@@ -38,8 +39,8 @@ impl Archive {
     pub(crate) fn insert_schedule(&self, record: &Record) -> Result<()> {
         self.connection.execute(
             "INSERT INTO native_schedules
-             (key_id, chat, wire_chat, message_id, scheduled_at, text, state, reveal_key, envelope)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             (key_id, chat, wire_chat, message_id, scheduled_at, text, state, reveal_key, envelope, wire_author)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 record.summary.key_id,
                 record.summary.chat,
@@ -49,7 +50,8 @@ impl Archive {
                 record.summary.text,
                 record.summary.state.code(),
                 record.reveal_key.as_slice(),
-                record.envelope
+                record.envelope,
+                record.wire_author,
             ],
         )?;
         Ok(())
@@ -87,7 +89,7 @@ impl Archive {
     pub(crate) fn schedule_record(&self, key_id: &str) -> Result<Option<Record>> {
         self.connection.query_row(
             "SELECT key_id, chat, scheduled_at, text, state,
-                    wire_chat, message_id, reveal_key, envelope
+                    wire_chat, message_id, reveal_key, envelope, wire_author
              FROM native_schedules WHERE key_id = ?1",
             [key_id],
             |row| {
@@ -100,6 +102,7 @@ impl Archive {
                 Ok(Record {
                     summary: summary(row)?,
                     wire_chat: row.get(5)?,
+                    wire_author: row.get(9)?,
                     message_id: row.get(6)?,
                     reveal_key,
                     envelope: row.get(8)?,
@@ -116,6 +119,23 @@ impl Archive {
             "UPDATE native_schedules SET state = ?3 WHERE key_id = ?1 AND state = ?2",
             params![key_id, from.code(), to.code()],
         ).map(|changed| changed != 0)
+    }
+
+    /// Persist the original sender even if a post notice has already
+    /// advanced the state. Both database writes are atomic.
+    pub(crate) fn settle_schedule_with_author(
+        &self, key_id: &str, from: State, to: State, author: Option<&str>,
+    ) -> Result<bool> {
+        let batch = super::Batch::begin(&self.connection)?;
+        if let Some(author) = author {
+            self.connection.execute(
+                "UPDATE native_schedules SET wire_author = COALESCE(wire_author, ?2) WHERE key_id = ?1",
+                params![key_id, author],
+            )?;
+        }
+        let changed = self.transition_schedule(key_id, from, to)?;
+        batch.commit()?;
+        Ok(changed)
     }
 
     /// An unrecognized/non-success post is not evidence of cancellation or
@@ -152,6 +172,7 @@ mod tests {
                 state,
             },
             wire_chat: chat.to_owned(),
+            wire_author: None,
             message_id: key_id.to_owned(),
             reveal_key: [9; 32],
             envelope: vec![1, 2, 3],
@@ -172,6 +193,17 @@ mod tests {
         assert_eq!(stored.envelope, vec![1, 2, 3]);
         a.clear().unwrap();
         assert!(a.schedule_record("k1").unwrap().is_none());
+    }
+
+    #[test]
+    fn original_group_author_survives_late_ack() {
+        let archive = Archive::in_memory().unwrap();
+        archive.insert_schedule(&record("g", "1-2@g.us", State::Publishing)).unwrap();
+        archive.mark_schedule_posted("g").unwrap();
+        assert!(!archive.settle_schedule_with_author("g", State::Publishing, State::Scheduled, Some("42@lid")).unwrap());
+        let stored = archive.schedule_record("g").unwrap().unwrap();
+        assert_eq!(stored.wire_author.as_deref(), Some("42@lid"));
+        assert_eq!(stored.summary.state, State::Posted);
     }
 
     #[test]

@@ -309,6 +309,7 @@ const UNREAD_MENTIONING: &str = "SELECT id, mentions, timestamp,
 
 /// Adds columns introduced after the initial schema when missing.
 const MIGRATIONS: &[(&str, &str, &str)] = &[
+    ("native_schedules", "wire_author", "TEXT"),
     ("message_removals", "account", "TEXT NOT NULL DEFAULT ''"),
     (
         "pending_message_removals",

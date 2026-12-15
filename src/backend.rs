@@ -251,6 +251,7 @@ pub enum Command {
         from: crate::scheduling::State,
         to: crate::scheduling::State,
         error: Option<String>,
+        wire_author: Option<String>,
     },
     SendText {
         chat: ChatId,

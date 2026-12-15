@@ -113,6 +113,7 @@ impl fmt::Debug for Summary {
 pub struct Record {
     pub summary: Summary,
     pub wire_chat: String,
+    pub wire_author: Option<String>,
     pub message_id: String,
     pub reveal_key: [u8; 32],
     pub envelope: Vec<u8>,

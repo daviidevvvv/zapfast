@@ -8287,9 +8287,9 @@ impl Worker {
                     self.schedule_finished(request, &chat, Err(error));
                 }
             }
-            Command::ScheduleSettled { session, request, chat, key_id, from, to, error } => {
+            Command::ScheduleSettled { session, request, chat, key_id, from, to, error, wire_author } => {
                 if session == self.account_session {
-                    self.schedule_settled(request, &chat, &key_id, from, to, error);
+                    self.schedule_settled(request, &chat, &key_id, from, to, error, wire_author.as_deref());
                 }
             }
             Command::SendText {
