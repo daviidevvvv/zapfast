@@ -2782,6 +2782,8 @@ pub enum Dialog {
         /// Message ids, in the order they appear in the chat.
         messages: Vec<String>,
     },
+    ScheduleMessage(ChatId),
+    ScheduledMessages(ChatId),
     CreatePoll(ChatId),
     /// Picks the spot to send, from coordinates or a map link.
     SendLocation(ChatId),
@@ -3089,6 +3091,21 @@ pub enum Action {
     /// Restricts the in-chat search to a local calendar day.
     SetChatSearchDay(Option<jiff::civil::Date>),
     CloseChat,
+    ScheduleDraft {
+        account: AccountId,
+        chat: ChatId,
+        at: i64,
+    },
+    CancelSchedule {
+        account: AccountId,
+        chat: ChatId,
+        key_id: String,
+    },
+    SetSchedulePreset {
+        account: AccountId,
+        minutes: u32,
+    },
+    RefreshSchedules(ChatId),
     SendText {
         chat: ChatId,
         text: String,

@@ -3231,6 +3231,8 @@ impl App {
             &self.dialog,
             Some(
                 Dialog::CreatePoll(chat)
+                    | Dialog::ScheduleMessage(chat)
+                    | Dialog::ScheduledMessages(chat)
                     | Dialog::SendLocation(chat)
                     | Dialog::ConfirmDeleteChat(chat)
                     | Dialog::ConfirmClearChat(chat)
@@ -4431,11 +4433,73 @@ impl App {
 
     fn apply_backend_event(&mut self, event: Event, live: bool) {
         match event {
-            Event::ScheduledList { .. } => {}
-            Event::ScheduleFinished { result, .. } => {
+            Event::ScheduledList { chat, result } => {
+                if live && !self.events_hidden
+                    && self.dialog == Some(Dialog::ScheduledMessages(chat))
+                {
+                    match result {
+                        Ok(rows) => {
+                            self.schedule_rows = Some(rows);
+                            self.schedule_list_error = None;
+                        }
+                        Err(error) => self.schedule_list_error = Some(error),
+                    }
+                }
+            }
+            Event::ScheduleFinished { request, chat, result } => {
+                use crate::scheduling::State;
+                if !self.schedule_pending.as_ref().is_some_and(|pending|
+                    pending.request == request && pending.chat == chat)
+                {
+                    return;
+                }
+                let pending = self.schedule_pending.take().expect("matching schedule request");
+                let published = matches!(&result, Ok(State::Scheduled | State::Uncertain | State::Posted));
+                if published && let Some(original) = pending.clear_text.as_ref() {
+                    let same_visible = live && !self.events_hidden
+                        && self.open_chat.as_deref() == Some(chat.as_str());
+                    if same_visible && self.composer == *original
+                        && self.editing.is_none() && self.reply_to.is_none() && self.pending.is_empty()
+                    {
+                        self.composer.clear();
+                        self.composer_mentions.clear();
+                        self.composer_preview = None;
+                        self.preview_seen = None;
+                        self.invalidate_composer_undo();
+                        self.drafts.remove(&chat);
+                        self.store_draft(&chat, "");
+                    } else if !same_visible
+                        && self.drafts.get(&chat) == Some(original)
+                        && !self.attachment_drafts.contains_key(&chat)
+                    {
+                        self.drafts.remove(&chat);
+                        self.store_draft(&chat, "");
+                    }
+                }
                 if live && !self.events_hidden {
                     match result {
-                        Ok(state) => self.toast(state.label()),
+                        Ok(state) => {
+                            if published && pending.clear_text.is_some()
+                                && self.dialog == Some(Dialog::ScheduleMessage(chat.clone()))
+                            {
+                                self.schedule_form = Default::default();
+                                self.schedule_rows = None;
+                                self.schedule_list_error = None;
+                                self.schedule_cancel_confirm = None;
+                                self.dialog = Some(Dialog::ScheduledMessages(chat.clone()));
+                                self.backend.send(Command::LoadSchedules { chat });
+                            }
+                            if matches!(state, State::Uncertain | State::CancelUncertain) {
+                                let warning = if self.locale == crate::i18n::Locale::Italian {
+                                    "Esito non confermato. Controlla WhatsApp prima di ripetere l'operazione."
+                                } else {
+                                    "Outcome not confirmed. Check WhatsApp before trying again."
+                                };
+                                self.toast_error(warning);
+                            } else {
+                                self.toast(crate::scheduling::label(self.locale, state));
+                            }
+                        }
                         Err(error) => self.toast_error(error),
                     }
                 }
@@ -6036,6 +6100,11 @@ impl App {
                 self.interactive_sending.clear();
                 self.poll_creating = false;
                 self.poll_draft = Default::default();
+                self.schedule_form = Default::default();
+                self.schedule_rows = None;
+                self.schedule_list_error = None;
+                self.schedule_cancel_confirm = None;
+                self.schedule_pending = None;
                 self.notifications.clear_account(&account);
                 self.chats.clear();
                 self.conversations.clear();
@@ -8770,11 +8839,76 @@ impl App {
                 self.picked_call = None;
                 self.close_open_chat();
             }
+            Action::ScheduleDraft { account, chat, at } => {
+                if account != self.account().id
+                    || self.dialog != Some(Dialog::ScheduleMessage(chat.clone()))
+                    || self.open_chat.as_deref() != Some(chat.as_str())
+                    || self.schedule_pending.is_some() || !self.is_connected()
+                    || !crate::scheduling::supported_chat(&chat)
+                    || self.blocklist.contains(&chat)
+                    || !self.chat(&chat).is_some_and(Chat::can_send)
+                    || self.editing.is_some() || self.reply_to.is_some() || !self.pending.is_empty()
+                {
+                    return;
+                }
+                let text = self.schedule_form.text.trim().to_owned();
+                if let Err(error) = crate::scheduling::validate(&text, crate::util::now(), at) {
+                    self.schedule_form.error = Some(error.to_owned());
+                    return;
+                }
+                self.schedule_request = self.schedule_request.wrapping_add(1);
+                let request = self.schedule_request;
+                let original = self.schedule_form.original.clone();
+                self.schedule_pending = Some(crate::scheduling::Pending {
+                    request, chat: chat.clone(), clear_text: Some(original),
+                });
+                self.backend.send(Command::ScheduleText { request, chat, text, at });
+            }
+            Action::CancelSchedule { account, chat, key_id } => {
+                if account != self.account().id
+                    || self.dialog != Some(Dialog::ScheduledMessages(chat.clone()))
+                    || self.open_chat.as_deref() != Some(chat.as_str())
+                    || self.schedule_pending.is_some() || !self.is_connected()
+                    || self.schedule_cancel_confirm.as_deref() != Some(key_id.as_str())
+                {
+                    return;
+                }
+                self.schedule_request = self.schedule_request.wrapping_add(1);
+                let request = self.schedule_request;
+                self.schedule_pending = Some(crate::scheduling::Pending {
+                    request, chat: chat.clone(), clear_text: None,
+                });
+                self.schedule_cancel_confirm = None;
+                self.backend.send(Command::CancelSchedule { request, chat, key_id });
+            }
+            Action::RefreshSchedules(chat) => {
+                if self.dialog == Some(Dialog::ScheduledMessages(chat.clone()))
+                    && self.open_chat.as_deref() == Some(chat.as_str())
+                {
+                    self.schedule_list_error = None;
+                    self.backend.send(Command::LoadSchedules { chat });
+                }
+            }
+            Action::SetSchedulePreset { account, minutes } => {
+                if account == self.account().id {
+                    let account = self.account_mut();
+                    account.settings.schedule_preset_minutes = minutes.clamp(10, 14 * 24 * 60);
+                    account.mark_settings_dirty();
+                }
+            }
             Action::SendText {
                 chat,
                 text,
                 quoting,
             } => {
+                if self.schedule_pending.as_ref().is_some_and(|pending|
+                    pending.chat == chat && pending.clear_text.as_ref() == Some(&text))
+                {
+                    self.composer = text;
+                    self.focus_composer = true;
+                    self.toast_error("The schedule is still being confirmed");
+                    return;
+                }
                 self.send_text(chat, text, quoting);
                 self.reply_to = None;
             }
@@ -10324,6 +10458,33 @@ impl App {
                 self.backend.send(Command::SetFavorite(chat, favorite));
             }
             Action::ShowDialog(dialog) => {
+                if let Dialog::ScheduleMessage(chat) | Dialog::ScheduledMessages(chat) = &dialog {
+                    if self.open_chat.as_deref() != Some(chat.as_str())
+                        || !crate::scheduling::supported_chat(chat)
+                        || self.schedule_pending.is_some()
+                    {
+                        return;
+                    }
+                    if matches!(&dialog, Dialog::ScheduleMessage(_)) {
+                        if self.editing.is_some() || self.reply_to.is_some()
+                            || !self.pending.is_empty() || !self.composer_mentions.is_empty()
+                            || !self.chat(chat).is_some_and(Chat::can_send)
+                            || self.blocklist.contains(chat)
+                        {
+                            return;
+                        }
+                        self.schedule_form = crate::scheduling::Form::new(
+                            self.composer.clone(),
+                            self.account().settings.schedule_preset_minutes,
+                            crate::util::now(),
+                        );
+                    } else {
+                        self.schedule_rows = None;
+                        self.schedule_list_error = None;
+                        self.schedule_cancel_confirm = None;
+                        self.backend.send(Command::LoadSchedules { chat: chat.clone() });
+                    }
+                }
                 self.cancel_contact_dialog_request();
                 self.clear_chat_lock_entry();
                 if dialog == Dialog::BlockedContacts {
@@ -10380,6 +10541,15 @@ impl App {
                 self.dialog = Some(dialog);
             }
             Action::CloseDialog => {
+                if matches!(self.dialog, Some(Dialog::ScheduleMessage(_) | Dialog::ScheduledMessages(_))) {
+                    if self.schedule_pending.is_some() {
+                        return;
+                    }
+                    self.schedule_form = Default::default();
+                    self.schedule_rows = None;
+                    self.schedule_list_error = None;
+                    self.schedule_cancel_confirm = None;
+                }
                 if matches!(self.dialog, Some(Dialog::ExportChat { .. }))
                     && self.chat_export.is_some()
                 {

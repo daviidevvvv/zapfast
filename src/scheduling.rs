@@ -124,9 +124,137 @@ impl fmt::Debug for Record {
     }
 }
 
+/// A user-composed one-off message. The original composer is only cleared
+/// after the server accepts the schedule or a durable uncertain record exists.
+pub struct Form {
+    pub text: String,
+    pub original: String,
+    pub date: String,
+    pub hour: i8,
+    pub minute: i8,
+    pub custom_minutes: u32,
+    pub error: Option<String>,
+}
+
+impl Default for Form {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            original: String::new(),
+            date: String::new(),
+            hour: 9,
+            minute: 0,
+            custom_minutes: 120,
+            error: None,
+        }
+    }
+}
+
+impl Form {
+    pub fn new(text: String, custom_minutes: u32, now: i64) -> Self {
+        let mut form = Self {
+            original: text.clone(),
+            text,
+            custom_minutes: custom_minutes.clamp(10, 14 * 24 * 60),
+            ..Self::default()
+        };
+        form.relative(now, 60);
+        form
+    }
+
+    pub fn relative(&mut self, now: i64, minutes: u32) {
+        let at = now.saturating_add(i64::from(minutes) * 60);
+        // Round up rather than unexpectedly choosing an earlier time.
+        let at = at.saturating_add(59).div_euclid(60).saturating_mul(60);
+        if let Ok(stamp) = jiff::Timestamp::from_second(at) {
+            let when = stamp.to_zoned_datetime(jiff::tz::TimeZone::system());
+            self.date = when.date().to_string();
+            self.hour = when.hour();
+            self.minute = when.minute();
+            self.error = None;
+        }
+    }
+
+    pub fn tomorrow_morning(&mut self) {
+        if let Ok(date) = crate::util::today().tomorrow() {
+            self.date = date.to_string();
+            self.hour = 9;
+            self.minute = 0;
+            self.error = None;
+        }
+    }
+
+    pub fn timestamp(&self) -> Result<i64, &'static str> {
+        let date = self.date.parse::<jiff::civil::Date>().map_err(|_| "Enter a valid date (YYYY-MM-DD)")?;
+        resolve_local(date, self.hour, self.minute, jiff::tz::TimeZone::system())
+    }
+}
+
+/// Resolve a local wall-clock minute explicitly. On a daylight-saving gap or
+/// fold the user must choose another minute rather than silently sending early
+/// or late. This bounded scan runs only when confirming the dialog.
+fn resolve_local(
+    date: jiff::civil::Date, hour: i8, minute: i8, zone: jiff::tz::TimeZone,
+) -> Result<i64, &'static str> {
+    if !(0..24).contains(&hour) || !(0..60).contains(&minute) {
+        return Err("Enter a valid time");
+    }
+    let start = date.to_zoned_datetime(zone.clone()).ok()
+        .and_then(|z| z.start_of_day().ok())
+        .ok_or("Date is outside the supported range")?.timestamp().as_second();
+    let end = date.tomorrow().ok()
+        .and_then(|d| d.to_zoned_datetime(zone.clone()).ok())
+        .and_then(|z| z.start_of_day().ok())
+        .ok_or("Date is outside the supported range")?.timestamp().as_second();
+    let mut matched = None;
+    for at in (start..end).step_by(60) {
+        let Ok(stamp) = jiff::Timestamp::from_second(at) else { continue; };
+        let local = stamp.to_zoned_datetime(zone.clone());
+        if local.date() == date && local.hour() == hour && local.minute() == minute {
+            if matched.replace(at).is_some() {
+                return Err("This time occurs twice because the clock changes; choose another minute");
+            }
+        }
+    }
+    matched.ok_or("This time does not exist in the local time zone")
+}
+
+pub struct Pending {
+    pub request: u64,
+    pub chat: String,
+    pub clear_text: Option<String>,
+}
+
+pub fn label(locale: crate::i18n::Locale, state: State) -> &'static str {
+    if locale != crate::i18n::Locale::Italian {
+        return state.label();
+    }
+    match state {
+        State::Publishing => "Pubblicazione in corso",
+        State::Scheduled => "Programmato",
+        State::Uncertain => "Invio non confermato",
+        State::Cancelling => "Annullamento in corso",
+        State::CancelUncertain => "Annullamento non confermato",
+        State::Cancelled => "Annullato",
+        State::Rejected => "Rifiutato",
+        State::Posted => "Pubblicato da WhatsApp",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolves_local_time_and_rejects_clock_gaps_and_folds() {
+        let zone = jiff::tz::TimeZone::get("Europe/Rome").unwrap();
+        let date = jiff::civil::date(2026, 12, 15);
+        let at = resolve_local(date, 17, 0, zone.clone()).unwrap();
+        let expected = "2026-12-15T16:00:00Z".parse::<jiff::Timestamp>().unwrap();
+        assert_eq!(at, expected.as_second());
+        assert!(resolve_local(jiff::civil::date(2027, 3, 28), 2, 30, zone.clone()).is_err());
+        assert!(resolve_local(jiff::civil::date(2027, 10, 31), 2, 30, zone).is_err());
+    }
 
     #[test]
     fn validates_inclusive_window_without_overflow() {

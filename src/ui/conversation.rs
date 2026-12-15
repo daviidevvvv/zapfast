@@ -2272,7 +2272,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
                     } else {
                         Icon::Send
                     };
-                    if theme::circle_button(
+                    let send = theme::circle_button(
                         ui,
                         icon_kind,
                         button_width,
@@ -2280,11 +2280,26 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
                         hover,
                         icon,
                         crate::i18n::gettext(app.locale, "Send").as_ref(),
-                    )
-                        .tab_stop(Stop::Send)
-                        .clicked()
-                    {
+                    ).tab_stop(Stop::Send);
+                    if send.clicked() {
                         send_click = true;
+                    }
+                    if crate::scheduling::supported_chat(&chat.id)
+                        && !app.composer.trim().is_empty() && app.editing.is_none()
+                        && app.reply_to.is_none() && app.pending.is_empty()
+                        && app.composer_mentions().is_empty() && app.schedule_pending.is_none()
+                    {
+                        send.context_menu(|ui| {
+                            let label = if app.locale == crate::i18n::Locale::Italian {
+                                "Programma messaggio"
+                            } else {
+                                "Schedule message"
+                            };
+                            if widgets::menu_item(ui, &app.palette, Some(Icon::Clock), label) {
+                                app.actions.push(Action::ShowDialog(Dialog::ScheduleMessage(chat.id.clone())));
+                                ui.close();
+                            }
+                        });
                     }
                 });
                 }
@@ -2506,6 +2521,20 @@ fn composer_tools_menu(app: &mut App, chat: &Chat, plus: &egui::Response) {
                 if widgets::menu_item(ui, &app.palette, Some(Icon::MapPin), &send_location) {
                     app.actions
                         .push(Action::ShowDialog(Dialog::SendLocation(chat.id.clone())));
+                }
+                if crate::scheduling::supported_chat(&chat.id) {
+                    let italian = app.locale == crate::i18n::Locale::Italian;
+                    let schedule = if italian { "Programma messaggio" } else { "Schedule message" };
+                    let manage = if italian { "Invii programmati" } else { "Scheduled messages" };
+                    let can_schedule = app.editing.is_none() && app.reply_to.is_none()
+                        && app.pending.is_empty() && app.composer_mentions().is_empty()
+                        && app.schedule_pending.is_none();
+                    if can_schedule && widgets::menu_item(ui, &app.palette, Some(Icon::Clock), schedule) {
+                        app.actions.push(Action::ShowDialog(Dialog::ScheduleMessage(chat.id.clone())));
+                    }
+                    if widgets::menu_item(ui, &app.palette, Some(Icon::Calendar), manage) {
+                        app.actions.push(Action::ShowDialog(Dialog::ScheduledMessages(chat.id.clone())));
+                    }
                 }
                 let create_poll = crate::i18n::gettext(app.locale, "Create poll");
                 if widgets::menu_item(ui, &app.palette, Some(Icon::ListChecks), &create_poll) {
