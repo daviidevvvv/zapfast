@@ -2468,14 +2468,15 @@ impl Archive {
 
     /// Only unedited Meta AI placeholders whose original protobuf is still
     /// authoritative. Never reclassify revoked or live-edited messages.
-    pub fn bot_reply_placeholders(&self) -> Result<Vec<(String, String, Vec<u8>)>> {
+    pub fn bot_reply_placeholders(&self, after_rowid: i64) -> Result<Vec<(i64, String, String, Vec<u8>)>> {
         let mut statement = self.connection.prepare(
-            "SELECT chat, id, raw FROM messages WHERE raw IS NOT NULL AND edited = 0
+            "SELECT rowid, chat, id, raw FROM messages WHERE rowid > ?1 AND raw IS NOT NULL AND edited = 0
              AND json_valid(content)
              AND json_extract(content, '$.kind') = 'unsupported'
-             AND json_extract(content, '$.what') = 'Meta AI reply'",
+             AND json_extract(content, '$.what') = 'Meta AI reply'
+             ORDER BY rowid LIMIT 16",
         )?;
-        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        let rows = statement.query_map([after_rowid], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?;
         rows.collect()
     }
 

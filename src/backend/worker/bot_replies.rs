@@ -86,7 +86,10 @@ fn unified_parts(data: &[u8]) -> Option<Vec<String>> {
         #[serde(default)]
         text: Option<String>,
     }
-    let response: Response = serde_json::from_slice(data).ok()?;
+    let response: Response = match serde_json::from_slice(data) {
+        Ok(response) => response,
+        Err(_) => return unified_parts_compat(data, MAX_TEXT),
+    };
     let mut parts = Vec::new();
     let mut total = 0usize;
     for section in response.sections {
@@ -111,6 +114,32 @@ fn unified_parts(data: &[u8]) -> Option<Vec<String>> {
             if total > MAX_TEXT {
                 return None;
             }
+            parts.push(text.to_owned());
+        }
+    }
+    (!parts.is_empty()).then_some(parts)
+}
+
+// Unknown or nullable section layouts must not hide valid text in other
+// sections. Use the same text-only allowlist and size limit on fallback.
+fn unified_parts_compat(data: &[u8], max_text: usize) -> Option<Vec<String>> {
+    let response: serde_json::Value = serde_json::from_slice(data).ok()?;
+    let mut parts = Vec::new();
+    let mut total = 0usize;
+    for section in response.get("sections")?.as_array()? {
+        let Some(layout) = section.get("view_model") else { continue; };
+        let single = layout.get("primitive").into_iter();
+        let multiple = layout.get("primitives").and_then(serde_json::Value::as_array).into_iter().flatten();
+        for primitive in single.chain(multiple) {
+            if !matches!(primitive.get("__typename").and_then(serde_json::Value::as_str),
+                Some("FOATextPrimitive" | "GenAIMarkdownTextUXPrimitive")) {
+                continue;
+            }
+            let Some(text) = primitive.get("text").and_then(serde_json::Value::as_str) else { continue; };
+            let text = text.trim();
+            if text.is_empty() { continue; }
+            total = total.checked_add(text.len())?.checked_add(2)?;
+            if total > max_text { return None; }
             parts.push(text.to_owned());
         }
     }
@@ -278,6 +307,15 @@ mod tests {
             vec![text("Legacy")],
         );
         assert_eq!(classify(&message), Some(Content::text("Legacy")));
+    }
+
+    #[test]
+    fn unfamiliar_sections_do_not_hide_readable_text() {
+        let message = unified_reply(
+            br#"{"sections":[null,{"view_model":{"primitives":null}},{"view_model":{"primitive":{"__typename":"FOATextPrimitive","text":"Readable"}}}]}"#.to_vec(),
+            Vec::new(),
+        );
+        assert_eq!(classify(&message), Some(Content::text("Readable")));
     }
 
     #[test]

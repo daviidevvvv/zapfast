@@ -3368,32 +3368,40 @@ impl Worker {
     /// message kinds, old edits, or media. The marker is written only if all
     /// database operations succeed.
     fn backfill_bot_replies(&mut self) {
-        const KEY: &str = "bot_replies_unified";
+        const KEY: &str = "bot_replies_unified_v2";
         if self.archive.meta(KEY).ok().flatten().as_deref() == Some("1") {
             return;
         }
-        let rows = match self.archive.bot_reply_placeholders() {
-            Ok(rows) => rows,
-            Err(error) => {
-                log::warn!("could not read archived bot placeholders: {error}");
-                return;
-            }
-        };
         let mut updated = 0;
         let mut failed = false;
-        for (chat, id, raw) in rows {
-            let Ok(message) = wa::Message::decode_from_slice(&raw) else {
-                continue;
-            };
-            let Some(content @ Content::Text { .. }) = classify(&message) else {
-                continue;
-            };
-            match self.archive.set_content(&chat, &id, &content, false) {
-                Ok(true) => updated += 1,
-                Ok(false) => {}
+        let mut after_rowid = 0;
+        loop {
+            let rows = match self.archive.bot_reply_placeholders(after_rowid) {
+                Ok(rows) => rows,
                 Err(error) => {
-                    log::warn!("could not recover archived bot text: {error}");
+                    log::warn!("could not read archived bot placeholders: {error}");
                     failed = true;
+                    break;
+                }
+            };
+            if rows.is_empty() { break; }
+            for (rowid, chat, id, raw) in rows {
+                // Advance even when decoding fails: a permanent unknown
+                // message must not prevent recovery of subsequent pages.
+                after_rowid = rowid;
+                let Ok(message) = wa::Message::decode_from_slice(&raw) else {
+                    continue;
+                };
+                let Some(content @ Content::Text { .. }) = classify(&message) else {
+                    continue;
+                };
+                match self.archive.set_content(&chat, &id, &content, false) {
+                    Ok(true) => updated += 1,
+                    Ok(false) => {}
+                    Err(error) => {
+                        log::warn!("could not recover archived bot text: {error}");
+                        failed = true;
+                    }
                 }
             }
         }
@@ -17054,7 +17062,7 @@ mod tests {
             Content::Unsupported { .. }));
         assert_eq!(worker.archive.message(chat, "revoked").unwrap().unwrap().content, Content::Revoked);
         worker.backfill_bot_replies();
-        assert_eq!(worker.archive.meta("bot_replies_unified").unwrap().as_deref(), Some("1"));
+        assert_eq!(worker.archive.meta("bot_replies_unified_v2").unwrap().as_deref(), Some("1"));
     }
 
     /// A failed derived-row write keeps the album backfill retryable and preserves local paths.
