@@ -93,6 +93,8 @@ impl Archive {
              WHERE r.reveal_key IS NOT NULL AND COALESCE(e.scheduled_at, 0) <= ?1
                AND COALESCE(r.scheduled_at, 0) <= ?1
                AND (r.chat IS NULL OR r.chat = e.chat)
+               AND NOT EXISTS (SELECT 1 FROM native_schedule_unscheduled c
+                   WHERE c.chat = e.chat AND c.message_id = e.message_id AND c.sender = e.sender)
                AND (r.scheduled_at IS NULL OR e.scheduled_at IS NULL OR r.scheduled_at = e.scheduled_at)
              ORDER BY r.received_at, e.key_id LIMIT 32",
         )?;
@@ -108,6 +110,8 @@ impl Archive {
              WHERE e.key_id = ?1 AND r.reveal_key IS NOT NULL
                AND COALESCE(e.scheduled_at, 0) <= ?2 AND COALESCE(r.scheduled_at, 0) <= ?2
                AND (r.chat IS NULL OR r.chat = e.chat)
+               AND NOT EXISTS (SELECT 1 FROM native_schedule_unscheduled c
+                   WHERE c.chat = e.chat AND c.message_id = e.message_id AND c.sender = e.sender)
                AND (r.scheduled_at IS NULL OR e.scheduled_at IS NULL OR r.scheduled_at = e.scheduled_at)",
             params![key_id, now],
             |row| {
@@ -388,6 +392,17 @@ mod tests {
         assert!(!b.hold_received_schedule(&incoming()).unwrap());
         b.clear().unwrap();
         assert!(b.hold_received_schedule(&incoming()).unwrap());
+    }
+
+    #[test]
+    fn an_alias_merge_cannot_revive_a_cancelled_envelope() {
+        let archive = Archive::in_memory().unwrap();
+        archive.hold_received_schedule(&incoming()).unwrap();
+        archive.hold_schedule_reveal("release", None, Some(200), 200, &[9; 32]).unwrap();
+        archive.cancel_received_schedule("15550000000@s.whatsapp.net", "message", "15550000000@s.whatsapp.net", 100).unwrap();
+        archive.put_lid("1", "15550000000").unwrap();
+        assert!(archive.ready_schedule_keys(200).unwrap().is_empty());
+        assert!(archive.released_schedule("release", 200).unwrap().is_none());
     }
 
     #[test]

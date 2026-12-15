@@ -1328,6 +1328,7 @@ pub async fn run(
         archive_requests: HashMap::new(),
         archive_sequence: 0,
         account_session: 0,
+        pending_schedule_settlements: HashMap::new(),
         communities_refresh_generation: 0,
         early_acks: HashMap::new(),
         pin_generation: HashMap::new(),
@@ -1540,6 +1541,7 @@ pub async fn run(
             _ = tick.tick() => {
                 worker.watch_link();
                 worker.reveal_unconfirmed_after_grace();
+                worker.pump_schedule_settlements();
                 worker.pump_schedule_reveals();
                 worker.settle_presence();
                 worker.refresh_legacy_preferences();
@@ -1970,6 +1972,8 @@ struct Worker {
     /// group edit's) or ack from the old session is ignored rather than
     /// written to the next one.
     account_session: u64,
+    /// Network outcomes awaiting a retry of the LOCAL database write only.
+    pending_schedule_settlements: HashMap<String, scheduled::PendingSettlement>,
     /// Bumped on every `refresh_communities` call so older snapshots cannot
     /// overwrite a newer refresh within the same account session.
     communities_refresh_generation: u64,
@@ -5528,6 +5532,7 @@ impl Worker {
         self.awaiting_ack.clear();
         self.early_acks.clear();
         self.account_session = self.account_session.wrapping_add(1);
+        self.pending_schedule_settlements.clear();
         self.group_pictures_sent.clear();
         self.me_pn = None;
         self.me_lid = None;
@@ -22854,6 +22859,7 @@ mod receipt_tests {
             archive_requests: HashMap::new(),
             archive_sequence: 0,
             account_session: 0,
+            pending_schedule_settlements: HashMap::new(),
             communities_refresh_generation: 0,
             early_acks: HashMap::new(),
             pin_generation: HashMap::new(),

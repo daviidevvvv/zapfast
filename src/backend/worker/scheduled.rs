@@ -12,7 +12,28 @@ pub(super) fn is_sealed(message: &wa::Message) -> bool {
 }
 use whatsapp_rust::features::{ScheduledAcknowledgement, ScheduledError};
 
+pub(super) struct PendingSettlement {
+    chat: String,
+    from: State,
+    to: State,
+    wire_author: Option<String>,
+}
+
 impl Worker {
+    /// Retry the recorded network outcome locally. Never publish or cancel
+    /// a second time, and never let this stale outcome regress a server post.
+    pub(super) fn pump_schedule_settlements(&mut self) {
+        let pending = std::mem::take(&mut self.pending_schedule_settlements);
+        for (key, settlement) in pending {
+            match self.archive.settle_schedule_with_author(
+                &key, settlement.from, settlement.to, settlement.wire_author.as_deref(),
+            ) {
+                Ok(_) => self.load_schedules(&self.canonical_str(&settlement.chat)),
+                Err(_) => { self.pending_schedule_settlements.insert(key, settlement); }
+            }
+        }
+    }
+
     /// Persist only the encrypted body and routing metadata. A key attached
     /// to a sender's own metadata is NOT a recipient-side release.
     pub(super) fn receive_scheduled(&mut self, message: &wa::Message, info: &MessageInfo) {
@@ -69,8 +90,15 @@ impl Worker {
         let envelope = &released.envelope;
         let chat = self.canonical_str(&envelope.chat);
         let id = &envelope.message_id;
-        let already_filed = self.archive.message(&chat, id).ok().flatten().is_some_and(|row| !row.content.is_placeholder());
-        if already_filed || self.predates_removal(&chat, released.at) || self.message_was_removed(&chat, id) {
+        // A database read failure is not proof of deletion. Preserve the
+        // ciphertext and server key until we can check the archive again.
+        let (Ok(existing), Ok(removed), Ok(through)) = (
+            self.archive.message(&chat, id),
+            self.archive.message_removed(&chat, id),
+            self.archive.removal_point(&chat),
+        ) else { return; };
+        let already_filed = existing.is_some_and(|row| !row.content.is_placeholder());
+        if already_filed || removed || through.is_some_and(|cutoff| released.at <= cutoff) {
             let _ = self.archive.finish_received_schedule(key_id, now);
             return;
         }
@@ -145,6 +173,18 @@ impl Worker {
             return;
         }
         let result = self.archive.schedules_for_chat(&self.canonical_str(chat))
+            .map(|mut rows| {
+                for row in &mut rows {
+                    if let Some(pending) = self.pending_schedule_settlements.get(&row.key_id)
+                        && row.state == pending.from
+                    {
+                        row.state = if pending.from == State::Cancelling {
+                            State::CancelUncertain
+                        } else { State::Uncertain };
+                    }
+                }
+                rows
+            })
             .map_err(|_| "Could not read scheduled messages".to_owned());
         self.emit(Event::ScheduledList { chat: chat.to_owned(), result });
     }
@@ -260,6 +300,10 @@ impl Worker {
             self.schedule_finished(request, &chat, Err("Account is still synchronizing".into()));
             return;
         }
+        if self.pending_schedule_settlements.contains_key(&key_id) {
+            self.schedule_finished(request, &chat, Err("A local schedule update is awaiting recovery; check WhatsApp before trying again.".into()));
+            return;
+        }
         let Ok(Some(record)) = self.archive.schedule_record(&key_id) else {
             self.schedule_finished(request, &chat, Err("Scheduled message not found".into()));
             return;
@@ -311,7 +355,7 @@ impl Worker {
     }
 
     pub(super) fn schedule_settled(
-        &self, request: u64, chat: &str, key_id: &str,
+        &mut self, request: u64, chat: &str, key_id: &str,
         from: State, to: State, error: Option<String>, wire_author: Option<&str>,
     ) {
         // Retry only the local compare-and-set, never the network operation.
@@ -330,6 +374,9 @@ impl Worker {
             },
             Err(error) => {
                 log::warn!("could not settle native schedule: {error}");
+                self.pending_schedule_settlements.insert(key_id.to_owned(), PendingSettlement {
+                    chat: chat.to_owned(), from, to, wire_author: wire_author.map(str::to_owned),
+                });
                 Ok(if from == State::Cancelling { State::CancelUncertain } else { State::Uncertain })
             }
         };
