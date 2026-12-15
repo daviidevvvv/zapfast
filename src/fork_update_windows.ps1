@@ -40,7 +40,8 @@ try {
     $originalHash = Get-Hash $TargetExe
     Replace-Verified $TargetExe $SourceExe $BackupExe $ExpectedSha256
     $started = Start-Process -FilePath $TargetExe -PassThru
-    if ($started.WaitForExit(5000) -and $started.ExitCode -ne 0) {
+    # A clean exit can still mean single-instance refusal or no usable startup.
+    if ($started.WaitForExit(5000)) {
         throw "Updated program exited during startup (code $($started.ExitCode))"
     }
     Add-Content -LiteralPath $log -Value 'Candidate verified and restart requested. Previous executable retained.'
