@@ -1432,6 +1432,7 @@ pub async fn run(
     worker.load_state();
     worker.backfill();
     worker.backfill_wrapped_stickers();
+    worker.backfill_bot_replies();
     worker.backfill_extended_polls();
     worker.backfill_media_albums();
     worker.backfill_video_notes();
@@ -3354,6 +3355,48 @@ impl Worker {
         }
         if updated > 0 {
             log::info!("reclassified {updated} archived wrapped stickers");
+            self.emit_chats();
+        }
+    }
+
+    /// Recover previously unreadable Meta AI text without touching other
+    /// message kinds, old edits, or media. The marker is written only if all
+    /// database operations succeed.
+    fn backfill_bot_replies(&mut self) {
+        const KEY: &str = "bot_replies_unified";
+        if self.archive.meta(KEY).ok().flatten().as_deref() == Some("1") {
+            return;
+        }
+        let rows = match self.archive.bot_reply_placeholders() {
+            Ok(rows) => rows,
+            Err(error) => {
+                log::warn!("could not read archived bot placeholders: {error}");
+                return;
+            }
+        };
+        let mut updated = 0;
+        let mut failed = false;
+        for (chat, id, raw) in rows {
+            let Ok(message) = wa::Message::decode_from_slice(&raw) else {
+                continue;
+            };
+            let Some(content @ Content::Text { .. }) = classify(&message) else {
+                continue;
+            };
+            match self.archive.set_content(&chat, &id, &content, false) {
+                Ok(true) => updated += 1,
+                Ok(false) => {}
+                Err(error) => {
+                    log::warn!("could not recover archived bot text: {error}");
+                    failed = true;
+                }
+            }
+        }
+        if !failed && let Err(error) = self.archive.set_meta(KEY, "1") {
+            log::warn!("could not mark bot reply migration complete: {error}");
+        }
+        if updated > 0 {
+            log::info!("reclassified {updated} archived bot replies");
             self.emit_chats();
         }
     }
