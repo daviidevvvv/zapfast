@@ -1608,6 +1608,12 @@ impl Archive {
         let transaction = Batch::begin(&self.connection)?;
         let lid_chat = format!("{lid}@lid");
         let phone_chat = format!("{pn}@s.whatsapp.net");
+        // Move only the UI/archive chat alias. Cancellation uses the original
+        // wire chat and message reference, which must not change.
+        transaction.execute(
+            "UPDATE native_schedules SET chat = ?2 WHERE chat = ?1",
+            params![lid_chat, phone_chat],
+        )?;
         Self::merge_group_recipient(&transaction, &lid_chat, &phone_chat)?;
         let favorite = Self::move_favorite(&transaction, &lid_chat, &phone_chat)?;
         self.connection.execute(
@@ -2751,6 +2757,13 @@ impl Archive {
         }
         self.connection
             .execute("DELETE FROM poll_votes WHERE chat = ?1", params![chat])?;
+        // A local history purge must not lose control of an active server
+        // schedule. Only remove terminal history, not uncertain/active rows.
+        use crate::scheduling::State;
+        self.connection.execute(
+            "DELETE FROM native_schedules WHERE chat = ?1 AND state IN (?2, ?3, ?4)",
+            params![chat, State::Cancelled.code(), State::Rejected.code(), State::Posted.code()],
+        )?;
         Ok(())
     }
 

@@ -4,7 +4,7 @@
 //! Meta AI answers with a `rich_response_message`: a list of parts, each text,
 //! code, a table, a formula, an image, or a map. The parts that are text at
 //! heart become one text message, code in a WhatsApp monospace block; a reply
-//! with none of them may carry a newer unified JSON response instead.
+//! may also carry a newer unified JSON response alongside legacy parts.
 //! Unknown or non-text formats remain unsupported rather than being executed.
 
 use super::*;
@@ -26,19 +26,22 @@ pub(super) fn invoked(base: &wa::Message) -> Option<&wa::Message> {
 
 /// A rich response as the text it reads as.
 pub(super) fn content(reply: &AIRichResponseMessage) -> Content {
-    let parts: Vec<String> = reply.submessages.iter().filter_map(part).collect();
-    if parts.is_empty() {
-        if let Some(text) = reply
-            .unified_response
-            .as_option()
-            .and_then(|response| response.data.as_deref())
-            .and_then(unified_text)
-        {
-            return Content::Text {
-                text,
-                preview: None,
-            };
+    let mut parts: Vec<String> = reply.submessages.iter().filter_map(part).collect();
+    if let Some(unified) = reply
+        .unified_response
+        .as_option()
+        .and_then(|response| response.data.as_deref())
+        .and_then(unified_parts)
+    {
+        // Both representations may coexist. Keep legacy formatting and append
+        // new text, but do not display exact duplicate parts.
+        for text in unified {
+            if !parts.iter().any(|existing| existing.trim() == text.trim()) {
+                parts.push(text);
+            }
         }
+    }
+    if parts.is_empty() {
         return Content::Unsupported {
             what: UNREADABLE.to_owned(),
         };
@@ -52,37 +55,52 @@ pub(super) fn content(reply: &AIRichResponseMessage) -> Content {
 /// Decode only explicit text primitives in a known GenAI section layout.
 /// Other metadata, HTML, and interactive actions are not executed or displayed
 /// as if they were normal messages.
-fn unified_text(data: &[u8]) -> Option<String> {
+fn unified_parts(data: &[u8]) -> Option<Vec<String>> {
     const MAX_JSON: usize = 2 * 1024 * 1024;
     const MAX_TEXT: usize = 256 * 1024;
     if data.is_empty() || data.len() > MAX_JSON {
         return None;
     }
-    let response: serde_json::Value = serde_json::from_slice(data).ok()?;
-    let sections = response.get("sections")?.as_array()?;
+    // Deserialize only the known layout. Ignored fields never form a JSON
+    // Value tree, and only explicit text primitives can become chat content.
+    #[derive(serde::Deserialize)]
+    struct Response {
+        sections: Vec<Section>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Section {
+        #[serde(default)]
+        view_model: Option<Layout>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Layout {
+        #[serde(default)]
+        primitive: Option<Primitive>,
+        #[serde(default)]
+        primitives: Vec<Primitive>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Primitive {
+        #[serde(default, rename = "__typename")]
+        kind: Option<String>,
+        #[serde(default)]
+        text: Option<String>,
+    }
+    let response: Response = serde_json::from_slice(data).ok()?;
     let mut parts = Vec::new();
     let mut total = 0usize;
-    for section in sections {
-        let Some(layout) = section.get("view_model") else {
+    for section in response.sections {
+        let Some(layout) = section.view_model else {
             continue;
         };
-        let single = layout.get("primitive").into_iter();
-        let multiple = layout
-            .get("primitives")
-            .and_then(serde_json::Value::as_array)
-            .into_iter()
-            .flatten();
-        for primitive in single.chain(multiple) {
-            let kind = primitive
-                .get("__typename")
-                .and_then(serde_json::Value::as_str);
+        for primitive in layout.primitive.into_iter().chain(layout.primitives) {
             if !matches!(
-                kind,
+                primitive.kind.as_deref(),
                 Some("FOATextPrimitive" | "GenAIMarkdownTextUXPrimitive")
             ) {
                 continue;
             }
-            let Some(text) = primitive.get("text").and_then(serde_json::Value::as_str) else {
+            let Some(text) = primitive.text.as_deref() else {
                 continue;
             };
             let text = text.trim();
@@ -93,10 +111,10 @@ fn unified_text(data: &[u8]) -> Option<String> {
             if total > MAX_TEXT {
                 return None;
             }
-            parts.push(text);
+            parts.push(text.to_owned());
         }
     }
-    (!parts.is_empty()).then(|| parts.join("\n\n"))
+    (!parts.is_empty()).then_some(parts)
 }
 
 fn part(part: &AIRichResponseSubMessage) -> Option<String> {
@@ -260,6 +278,15 @@ mod tests {
             vec![text("Legacy")],
         );
         assert_eq!(classify(&message), Some(Content::text("Legacy")));
+    }
+
+    #[test]
+    fn mixed_replies_keep_new_text_without_repeating_legacy_text() {
+        let message = unified_reply(
+            br#"{"sections":[{"view_model":{"primitives":[{"__typename":"FOATextPrimitive","text":"Legacy"},{"__typename":"GenAIMarkdownTextUXPrimitive","text":"New paragraph"},{"__typename":"FOATextPrimitive","text":"New paragraph"},{"__typename":"GenAIFooterActionPrimitive","text":"Not an action to execute"}]}}]}"#.to_vec(),
+            vec![text("Legacy")],
+        );
+        assert_eq!(classify(&message), Some(Content::text("Legacy\n\nNew paragraph")));
     }
 
     #[test]

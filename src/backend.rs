@@ -2135,6 +2135,15 @@ impl Backend {
         let _ = self.commands.send(command);
     }
 
+    /// For operations whose UI must not wait forever if the worker has
+    /// already stopped. Unlike fire-and-forget commands, callers handle failure.
+    pub(crate) fn try_send_schedule(&self, command: Command) -> bool {
+        if self.offline {
+            return false;
+        }
+        self.commands.send(command).is_ok()
+    }
+
     /// Wake an offline demo when its local preview worker finishes.
     #[cfg(any(test, feature = "demo"))]
     pub(crate) fn attach_demo_window(&self, ctx: &egui::Context) {

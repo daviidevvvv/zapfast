@@ -252,9 +252,30 @@ pub fn label(locale: crate::i18n::Locale, state: State) -> &'static str {
     }
 }
 
+/// An elapsed delivery time alone does not prove that the server posted it.
+pub fn label_at(locale: crate::i18n::Locale, state: State, at: i64, now: i64) -> &'static str {
+    if state == State::Scheduled && at <= now {
+        if locale == crate::i18n::Locale::Italian {
+            "In attesa di verifica"
+        } else {
+            "Awaiting verification"
+        }
+    } else {
+        label(locale, state)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn elapsed_schedules_are_not_displayed_as_confirmed_posts() {
+        use crate::i18n::Locale;
+        assert_eq!(label_at(Locale::Italian, State::Scheduled, 100, 100), "In attesa di verifica");
+        assert_eq!(label_at(Locale::Italian, State::Scheduled, 101, 100), "Programmato");
+        assert_eq!(label_at(Locale::Italian, State::Posted, 100, 101), "Pubblicato da WhatsApp");
+    }
 
     #[test]
     fn resolves_local_time_and_rejects_clock_gaps_and_folds() {

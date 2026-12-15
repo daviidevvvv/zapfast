@@ -4487,7 +4487,9 @@ impl App {
                                 self.schedule_list_error = None;
                                 self.schedule_cancel_confirm = None;
                                 self.dialog = Some(Dialog::ScheduledMessages(chat.clone()));
-                                self.backend.send(Command::LoadSchedules { chat });
+                                if !self.backend.try_send_schedule(Command::LoadSchedules { chat }) {
+                                    self.schedule_list_error = Some("WhatsApp worker unavailable.".into());
+                                }
                             }
                             if matches!(state, State::Uncertain | State::CancelUncertain) {
                                 let warning = if self.locale == crate::i18n::Locale::Italian {
@@ -8862,7 +8864,10 @@ impl App {
                 self.schedule_pending = Some(crate::scheduling::Pending {
                     request, chat: chat.clone(), clear_text: Some(original),
                 });
-                self.backend.send(Command::ScheduleText { request, chat, text, at });
+                if !self.backend.try_send_schedule(Command::ScheduleText { request, chat, text, at }) {
+                    self.schedule_pending = None;
+                    self.toast_error("WhatsApp worker unavailable; the message was not scheduled.");
+                }
             }
             Action::CancelSchedule { account, chat, key_id } => {
                 if account != self.account().id
@@ -8879,14 +8884,19 @@ impl App {
                     request, chat: chat.clone(), clear_text: None,
                 });
                 self.schedule_cancel_confirm = None;
-                self.backend.send(Command::CancelSchedule { request, chat, key_id });
+                if !self.backend.try_send_schedule(Command::CancelSchedule { request, chat, key_id }) {
+                    self.schedule_pending = None;
+                    self.toast_error("WhatsApp worker unavailable; cancellation was not sent.");
+                }
             }
             Action::RefreshSchedules(chat) => {
                 if self.dialog == Some(Dialog::ScheduledMessages(chat.clone()))
                     && self.open_chat.as_deref() == Some(chat.as_str())
                 {
                     self.schedule_list_error = None;
-                    self.backend.send(Command::LoadSchedules { chat });
+                    if !self.backend.try_send_schedule(Command::LoadSchedules { chat }) {
+                        self.schedule_list_error = Some("WhatsApp worker unavailable.".into());
+                    }
                 }
             }
             Action::SetSchedulePreset { account, minutes } => {
@@ -10482,7 +10492,9 @@ impl App {
                         self.schedule_rows = None;
                         self.schedule_list_error = None;
                         self.schedule_cancel_confirm = None;
-                        self.backend.send(Command::LoadSchedules { chat: chat.clone() });
+                        if !self.backend.try_send_schedule(Command::LoadSchedules { chat: chat.clone() }) {
+                            self.schedule_list_error = Some("WhatsApp worker unavailable.".into());
+                        }
                     }
                 }
                 self.cancel_contact_dialog_request();
@@ -10542,9 +10554,8 @@ impl App {
             }
             Action::CloseDialog => {
                 if matches!(self.dialog, Some(Dialog::ScheduleMessage(_) | Dialog::ScheduledMessages(_))) {
-                    if self.schedule_pending.is_some() {
-                        return;
-                    }
+                    // Closing a dialog is not cancellation of the native operation.
+                    // Keep the request token until the matching worker result arrives.
                     self.schedule_form = Default::default();
                     self.schedule_rows = None;
                     self.schedule_list_error = None;

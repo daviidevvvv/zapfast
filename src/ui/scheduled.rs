@@ -16,7 +16,7 @@ fn heading(app: &mut App, ui: &mut egui::Ui, label: &str) {
         theme::icon(ui, Icon::Clock, 20.0, palette.accent);
         theme::text(ui, label, theme::bold(18.0), palette.text);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.add_enabled(app.schedule_pending.is_none(), egui::Button::new("×")).clicked() {
+            if ui.add(egui::Button::new("×")).clicked() {
                 app.actions.push(Action::CloseDialog);
             }
         });
@@ -94,7 +94,7 @@ pub fn compose(app: &mut App, ui: &mut egui::Ui, chat: &str) {
     }
     ui.separator();
     ui.horizontal_wrapped(|ui| {
-        if theme::soft_button(ui, &palette, None, tr(locale, "Close", "Chiudi"), false).clicked() && !pending {
+        if theme::soft_button(ui, &palette, None, tr(locale, "Close", "Chiudi"), false).clicked() {
             app.actions.push(Action::CloseDialog);
         }
         let label = if pending {
@@ -137,19 +137,36 @@ pub fn manage(app: &mut App, ui: &mut egui::Ui, chat: &str) {
     let account = app.account().id.clone();
     let connected = app.is_connected();
     let now = crate::util::now();
-    if let Some(rows) = app.schedule_rows.clone() {
+    if let Some(rows) = app.schedule_rows.as_ref() {
         if rows.is_empty() {
             theme::text(ui, tr(locale, "No scheduled messages here", "Nessun invio programmato"), theme::regular(13.5), palette.dim);
         }
-        egui::ScrollArea::vertical().id_salt("native-schedule-list")
+        // Render a bounded page of variable-height rows without cloning their text.
+        const PAGE_SIZE: usize = 40;
+        let page_id = ui.make_persistent_id(("native-schedule-page", account.as_str(), chat));
+        let pages = rows.len().div_ceil(PAGE_SIZE).max(1);
+        let mut page = ui.data_mut(|data| data.get_temp::<usize>(page_id).unwrap_or(0)).min(pages - 1);
+        if pages > 1 {
+            ui.horizontal(|ui| {
+                if ui.add_enabled(page > 0, egui::Button::new(tr(locale, "Previous", "Precedente"))).clicked() {
+                    page -= 1;
+                }
+                ui.label(format!("{} / {}", page + 1, pages));
+                if ui.add_enabled(page + 1 < pages, egui::Button::new(tr(locale, "Next", "Successiva"))).clicked() {
+                    page += 1;
+                }
+            });
+            ui.data_mut(|data| data.insert_temp(page_id, page));
+        }
+        egui::ScrollArea::vertical().id_salt(("native-schedule-list", page))
             .max_height((ui.ctx().content_rect().height() - 240.0).clamp(100.0, 400.0))
             .show(ui, |ui| {
-                for row in rows {
+                for row in rows.iter().skip(page * PAGE_SIZE).take(PAGE_SIZE) {
                     ui.group(|ui| {
                         ui.horizontal_wrapped(|ui| {
                             let day = crate::util::day_key(row.at).map(|d| d.to_string()).unwrap_or_default();
                             theme::text(ui, format!("{day} · {}", crate::util::clock(row.at)), theme::medium(13.0), palette.text);
-                            theme::text(ui, crate::scheduling::label(locale, row.state), theme::regular(12.0), palette.secondary);
+                            theme::text(ui, crate::scheduling::label_at(locale, row.state, row.at, now), theme::regular(12.0), palette.secondary);
                         });
                         theme::text(ui, &row.text, theme::regular(13.5), palette.text);
                         if row.state.can_cancel() && row.at > now {
@@ -175,7 +192,7 @@ pub fn manage(app: &mut App, ui: &mut egui::Ui, chat: &str) {
     } else if app.schedule_list_error.is_none() {
         ui.spinner();
     }
-    if theme::soft_button(ui, &palette, None, tr(locale, "Close", "Chiudi"), false).clicked() && !pending {
+    if theme::soft_button(ui, &palette, None, tr(locale, "Close", "Chiudi"), false).clicked() {
         app.actions.push(Action::CloseDialog);
     }
 }

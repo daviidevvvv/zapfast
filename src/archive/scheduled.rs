@@ -118,6 +118,16 @@ impl Archive {
         ).map(|changed| changed != 0)
     }
 
+    /// An unrecognized/non-success post is not evidence of cancellation or
+    /// delivery. Mark the pending publication as uncertain, preserving a later
+    /// SUCCESS and not overriding completed or cancellation states.
+    pub(crate) fn mark_schedule_post_uncertain(&self, key_id: &str) -> Result<bool> {
+        self.connection.execute(
+            "UPDATE native_schedules SET state = ?2 WHERE key_id = ?1 AND state IN (?3, ?4)",
+            params![key_id, State::Uncertain.code(), State::Publishing.code(), State::Scheduled.code()],
+        ).map(|changed| changed != 0)
+    }
+
     /// A positive post event is stronger than a publication/cancel ACK. Keep
     /// the row for now so a duplicate notification is idempotent.
     pub(crate) fn mark_schedule_posted(&self, key_id: &str) -> Result<bool> {
@@ -162,6 +172,33 @@ mod tests {
         assert_eq!(stored.envelope, vec![1, 2, 3]);
         a.clear().unwrap();
         assert!(a.schedule_record("k1").unwrap().is_none());
+    }
+
+    #[test]
+    fn non_success_posts_never_override_a_confirmed_terminal_state() {
+        let archive = Archive::in_memory().unwrap();
+        archive.insert_schedule(&record("p", "1@lid", State::Scheduled)).unwrap();
+        assert!(archive.mark_schedule_post_uncertain("p").unwrap());
+        assert_eq!(archive.schedule_record("p").unwrap().unwrap().summary.state, State::Uncertain);
+        assert!(archive.mark_schedule_posted("p").unwrap());
+        assert!(!archive.mark_schedule_post_uncertain("p").unwrap());
+        assert_eq!(archive.schedule_record("p").unwrap().unwrap().summary.state, State::Posted);
+    }
+
+    #[test]
+    fn alias_merge_preserves_wire_reference_and_purge_preserves_active_rows() {
+        let archive = Archive::in_memory().unwrap();
+        archive.insert_schedule(&record("active", "42@lid", State::Scheduled)).unwrap();
+        archive.insert_schedule(&record("done", "42@lid", State::Posted)).unwrap();
+        archive.put_lid("42", "15550000000").unwrap();
+        let phone = "15550000000@s.whatsapp.net";
+        assert!(archive.schedules_for_chat("42@lid").unwrap().is_empty());
+        assert_eq!(archive.schedules_for_chat(phone).unwrap().len(), 2);
+        let active = archive.schedule_record("active").unwrap().unwrap();
+        assert_eq!(active.wire_chat, "42@lid");
+        archive.delete_chat(phone).unwrap();
+        assert!(archive.schedule_record("done").unwrap().is_none());
+        assert!(archive.schedule_record("active").unwrap().is_some());
     }
 
     #[test]

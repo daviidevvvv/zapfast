@@ -12,9 +12,12 @@ impl Worker {
 
     pub(super) fn load_schedules(&self, chat: &str) {
         if !self.privacy_ready {
+            self.emit(Event::ScheduledList {
+                chat: chat.to_owned(), result: Err("Account is still synchronizing".into()),
+            });
             return;
         }
-        let result = self.archive.schedules_for_chat(chat)
+        let result = self.archive.schedules_for_chat(&self.canonical_str(chat))
             .map_err(|_| "Could not read scheduled messages".to_owned());
         self.emit(Event::ScheduledList { chat: chat.to_owned(), result });
     }
@@ -189,12 +192,18 @@ impl Worker {
     }
 
     pub(super) fn schedule_posted(&self, posted: &wa_events::ScheduledMessagePosted) {
-        if !posted.was_posted() { return; }
         let key_id = posted.reveal_key_id.as_str();
-        if let Ok(Some(record)) = self.archive.schedule_record(key_id)
-            && matches!(self.archive.mark_schedule_posted(key_id), Ok(true))
-        {
-            self.load_schedules(&record.summary.chat);
+        if let Ok(Some(record)) = self.archive.schedule_record(key_id) {
+            let changed = if posted.was_posted() {
+                self.archive.mark_schedule_posted(key_id)
+            } else {
+                self.archive.mark_schedule_post_uncertain(key_id)
+            };
+            match changed {
+                Ok(true) => self.load_schedules(&record.summary.chat),
+                Ok(false) => {}
+                Err(error) => log::warn!("could not reconcile native schedule post: {error}"),
+            }
         }
     }
 }
