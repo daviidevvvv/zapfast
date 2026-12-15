@@ -140,6 +140,8 @@ impl ForkUpdater {
         if pending_notice.is_some() {
             let _ = save_state(&state_file, &state);
         }
+        // A failed helper or rolled-back launch must not announce success.
+        let pending_notice = pending_notice.filter(|version| version == env!("CARGO_PKG_VERSION"));
         let (tx, rx) = mpsc::channel();
         Self {
             state_file,
@@ -574,12 +576,8 @@ fn ensure_upstream_remote(repo_dir: &Path, proxy_url: Option<&str>) -> Result<()
 fn resolve_target_ref(repo_dir: &Path, version: &str, proxy_url: Option<&str>) -> Option<String> {
     let tag_v = format!("refs/tags/v{version}");
     let tag_plain = format!("refs/tags/{version}");
-    for candidate in [
-        tag_v.as_str(),
-        tag_plain.as_str(),
-        "refs/remotes/upstream/main",
-        "refs/remotes/upstream/master",
-    ] {
+    // Never install an untagged branch tip when the requested release is absent.
+    for candidate in [tag_v.as_str(), tag_plain.as_str()] {
         let verify = format!("{candidate}^{{commit}}");
         if run_git(repo_dir, &["rev-parse", "--verify", &verify], proxy_url).is_ok() {
             return Some(candidate.to_owned());
@@ -607,7 +605,7 @@ fn run_cargo_build(
     cmd.args(["build", "--locked", "--release"])
         .current_dir(repo_dir)
         .env("PATH", &path_env)
-        .stdout(Stdio::piped())
+        .stdout(Stdio::null())
         .stderr(Stdio::piped());
     if let Some(target_dir) = target_dir_override {
         cmd.arg("--target-dir").arg(target_dir);
@@ -687,7 +685,7 @@ fn run_cargo_build(
     }
 }
 
-fn verify_built_binary(exe_path: &Path) -> Result<String, String> {
+fn verify_built_binary(exe_path: &Path, expected_version: &str) -> Result<String, String> {
     if !exe_path.is_file() {
         return Err(format!(
             "Eseguibile compilato non trovato in {}",
@@ -706,7 +704,42 @@ fn verify_built_binary(exe_path: &Path) -> Result<String, String> {
             output.status
         ));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    let banner = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if !matches_built_version(&banner, expected_version) {
+        return Err(format!(
+            "Versione compilata non corrispondente a {expected_version}: {banner}"
+        ));
+    }
+    Ok(banner)
+}
+
+fn matches_built_version(banner: &str, expected_version: &str) -> bool {
+    let mut parts = banner.split_whitespace();
+    parts.next() == Some("zapfast")
+        && parts.next() == Some(expected_version)
+        && parts.next().is_none()
+}
+
+#[cfg(windows)]
+fn sha256_file(path: &Path) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+    use std::io::Read;
+    let mut file = fs::File::open(path)?;
+    let mut digest = Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        digest.update(&buffer[..n]);
+    }
+    let mut text = String::with_capacity(64);
+    for byte in digest.finalize() {
+        write!(&mut text, "{byte:02x}").expect("formatting a string");
+    }
+    Ok(text)
 }
 
 fn stage_and_spawn_restart(built_exe: &Path, cache_dir: &Path) -> Result<(), String> {
@@ -716,10 +749,11 @@ fn stage_and_spawn_restart(built_exe: &Path, cache_dir: &Path) -> Result<(), Str
         .file_name()
         .map(|name| name.to_os_string())
         .unwrap_or_else(|| std::ffi::OsString::from("zapfast"));
-    new_name.push(".new");
+    let suffix = format!("{}-{}", std::process::id(), crate::util::now());
+    new_name.push(format!(".new-{suffix}"));
     let staged_new = current_exe.with_file_name(new_name);
     if staged_new.exists() {
-        let _ = fs::remove_file(&staged_new);
+        return Err("Esiste gia un aggiornamento preparato; nessun file sostituito.".to_owned());
     }
     fs::copy(built_exe, &staged_new).map_err(|err| {
         format!(
@@ -732,47 +766,20 @@ fn stage_and_spawn_restart(built_exe: &Path, cache_dir: &Path) -> Result<(), Str
     {
         fs::create_dir_all(cache_dir)
             .map_err(|err| format!("Impossibile creare la directory cache: {err}"))?;
-        let script_path = cache_dir.join("zapfast-apply-update.ps1");
+        let script_path = cache_dir.join(format!("zapfast-apply-update-{suffix}.ps1"));
         let mut bak_name = current_exe
             .file_name()
             .map(|name| name.to_os_string())
             .unwrap_or_else(|| std::ffi::OsString::from("zapfast"));
-        bak_name.push(".bak");
+        bak_name.push(format!(".bak-{suffix}"));
         let backup_exe = current_exe.with_file_name(bak_name);
         let pid = std::process::id();
-        let script = r#"param(
-    [Parameter(Mandatory=$true)][int]$TargetPid,
-    [Parameter(Mandatory=$true)][string]$TargetExe,
-    [Parameter(Mandatory=$true)][string]$SourceExe,
-    [Parameter(Mandatory=$true)][string]$BackupExe
-)
-$deadline = (Get-Date).AddSeconds(30)
-while ((Get-Date) -lt $deadline) {
-    if (-not (Get-Process -Id $TargetPid -ErrorAction SilentlyContinue)) { break }
-    Start-Sleep -Milliseconds 150
-}
-Start-Sleep -Milliseconds 250
-if (Test-Path -LiteralPath $TargetExe) {
-    Copy-Item -LiteralPath $TargetExe -Destination $BackupExe -Force -ErrorAction SilentlyContinue
-}
-$replaced = $false
-for ($i = 0; $i -lt 15; $i++) {
-    try {
-        Move-Item -LiteralPath $SourceExe -Destination $TargetExe -Force
-        $replaced = $true
-        break
-    } catch {
-        Start-Sleep -Milliseconds 300
-    }
-}
-if (-not $replaced -and (Test-Path -LiteralPath $BackupExe)) {
-    Copy-Item -LiteralPath $BackupExe -Destination $TargetExe -Force -ErrorAction SilentlyContinue
-}
-if (Test-Path -LiteralPath $TargetExe) {
-    Start-Process -FilePath $TargetExe | Out-Null
-}
-Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
-"#;
+        let expected = sha256_file(built_exe)
+            .map_err(|err| format!("Impossibile verificare il nuovo eseguibile: {err}"))?;
+        if sha256_file(&staged_new).ok().as_deref() != Some(expected.as_str()) {
+            return Err("La copia preparata non corrisponde alla build.".to_owned());
+        }
+        let script = include_str!("fork_update_windows.ps1");
         fs::write(&script_path, script)
             .map_err(|err| format!("Impossibile scrivere lo script di sostituzione: {err}"))?;
 
@@ -791,7 +798,9 @@ Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
         .arg("-SourceExe")
         .arg(&staged_new)
         .arg("-BackupExe")
-        .arg(&backup_exe);
+        .arg(&backup_exe)
+        .arg("-ExpectedSha256")
+        .arg(&expected);
         configure_hidden(&mut ps);
         ps.spawn()
             .map_err(|err| format!("Impossibile avviare il helper di aggiornamento: {err}"))?;
@@ -860,9 +869,8 @@ fn run_merge_and_update(
         proxy_url,
     )?;
 
-    let target_ref = resolve_target_ref(repo_dir, version, proxy_url).ok_or_else(|| {
-        format!("Nessun tag v{version} o branch upstream/main trovato dopo il fetch.")
-    })?;
+    let target_ref = resolve_target_ref(repo_dir, version, proxy_url)
+        .ok_or_else(|| format!("Nessun tag esatto per v{version} trovato dopo il fetch."))?;
     let target_sha = run_git(
         repo_dir,
         &["rev-parse", "--verify", &format!("{target_ref}^{{commit}}")],
@@ -964,7 +972,7 @@ fn run_merge_and_update(
         .unwrap_or_else(|| repo_dir.join("target"))
         .join("release")
         .join(exe_name);
-    let version_banner = verify_built_binary(&built_exe)?;
+    let version_banner = verify_built_binary(&built_exe, version)?;
     emit_progress(
         tx,
         waker,
@@ -1072,6 +1080,61 @@ mod tests {
                 url: "https://github.com/crmne/zapfast/releases/tag/v99.0.0".to_owned(),
                 published_at: Some("2026-11-18T00:00:00Z".to_owned()),
             })
+        );
+    }
+
+    #[test]
+    fn built_version_must_match_the_requested_release() {
+        assert!(matches_built_version("zapfast 0.22.1", "0.22.1"));
+        assert!(!matches_built_version("zapfast 0.22.2", "0.22.1"));
+        assert!(!matches_built_version("", "0.22.1"));
+        assert!(!matches_built_version("other 0.22.1", "0.22.1"));
+    }
+
+    #[test]
+    fn rollback_does_not_report_a_different_version_as_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::under(dir.path());
+        let state_file = dirs.state.join("fork_update_state.json");
+        let saved = PersistedState {
+            just_updated_to: Some("99.0.0".to_owned()),
+            ..Default::default()
+        };
+        save_state(&state_file, &saved).unwrap();
+        let mut updater = ForkUpdater::new(&dirs, Waker::default());
+        assert!(updater.take_just_updated_notice().is_none());
+        assert!(load_state(&state_file).just_updated_to.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_helper_rejects_bad_hash_and_restores_after_failed_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper = dir.path().join("helper.ps1");
+        let fixture = dir.path().join("test.ps1");
+        fs::write(&helper, include_str!("fork_update_windows.ps1")).unwrap();
+        fs::write(&fixture, include_str!("../tests/fork_update_windows.ps1")).unwrap();
+        let mut command = Command::new("powershell.exe");
+        command
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(&fixture)
+            .arg("-Root")
+            .arg(dir.path())
+            .arg("-Helper")
+            .arg(&helper);
+        configure_hidden(&mut command);
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 
