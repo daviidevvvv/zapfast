@@ -4431,6 +4431,15 @@ impl App {
 
     fn apply_backend_event(&mut self, event: Event, live: bool) {
         match event {
+            Event::ScheduledList { .. } => {}
+            Event::ScheduleFinished { result, .. } => {
+                if live && !self.events_hidden {
+                    match result {
+                        Ok(state) => self.toast(state.label()),
+                        Err(error) => self.toast_error(error),
+                    }
+                }
+            }
             Event::StorageStats {
                 stats,
                 token,

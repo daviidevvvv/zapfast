@@ -107,13 +107,21 @@ impl fmt::Debug for Summary {
 }
 
 /// Stored only in the owning account's encrypted SQLite archive. No Debug
-/// implementation: a reveal key must never be written to logs.
-pub(crate) struct Record {
+/// output containing its identifiers, text, envelope, or key.
+pub struct Record {
     pub summary: Summary,
     pub wire_chat: String,
     pub message_id: String,
     pub reveal_key: [u8; 32],
     pub envelope: Vec<u8>,
+}
+
+impl fmt::Debug for Record {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScheduleRecord")
+            .field("state", &self.summary.state)
+            .finish_non_exhaustive()
+    }
 }
 
 #[cfg(test)]

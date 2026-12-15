@@ -42,6 +42,7 @@ mod archive_chats;
 mod blocking;
 mod bot_names;
 mod bot_replies;
+mod scheduled;
 mod calls;
 #[cfg(test)]
 mod catch_up_bench;
@@ -1429,6 +1430,9 @@ pub async fn run(
         link_watch: Default::default(),
         forward_queue: None,
     };
+    if let Err(error) = worker.archive.recover_schedule_states() {
+        log::warn!("could not recover native schedule states: {error}");
+    }
     worker.load_state();
     worker.backfill();
     worker.backfill_wrapped_stickers();
@@ -2414,6 +2418,7 @@ impl Worker {
                     | Event::ChatSharedChanged(_)
                     | Event::ChatMedia { .. }
                     | Event::Statuses(_)
+                    | Event::ScheduledList { .. }
             )
         {
             return;
@@ -5014,6 +5019,7 @@ impl Worker {
                     .into_owned(),
                 ));
             }
+            E::ScheduledMessagePosted(posted) => self.schedule_posted(posted),
             E::Messages(batch) => {
                 for inbound in batch.messages.iter() {
                     self.resolve_lid_chat(&inbound.info.source.chat).await;
@@ -8258,6 +8264,26 @@ impl Worker {
                 result,
             } => self.poll_voted(chat, message, choices, at, result),
             Command::PollDecoded { vote, choices } => self.poll_decoded(vote, choices),
+            Command::ScheduleText { request, chat, text, at } => {
+                self.schedule_text(request, chat, text, at);
+            }
+            Command::LoadSchedules { chat } => self.load_schedules(&chat),
+            Command::CancelSchedule { request, chat, key_id } => {
+                self.cancel_schedule(request, chat, key_id);
+            }
+            Command::SchedulePrepared { session, request, record, proceed } => {
+                self.schedule_prepared(session, request, *record, proceed);
+            }
+            Command::ScheduleFailed { session, request, chat, error } => {
+                if session == self.account_session {
+                    self.schedule_finished(request, &chat, Err(error));
+                }
+            }
+            Command::ScheduleSettled { session, request, chat, key_id, from, to, error } => {
+                if session == self.account_session {
+                    self.schedule_settled(request, &chat, &key_id, from, to, error);
+                }
+            }
             Command::SendText {
                 chat,
                 text,

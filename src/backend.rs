@@ -216,6 +216,42 @@ pub enum Command {
         vote: crate::archive::PollVote,
         choices: Option<Vec<usize>>,
     },
+    /// One explicitly composed native scheduled send, not a local timer.
+    ScheduleText {
+        request: u64,
+        chat: ChatId,
+        text: String,
+        at: i64,
+    },
+    LoadSchedules {
+        chat: ChatId,
+    },
+    CancelSchedule {
+        request: u64,
+        chat: ChatId,
+        key_id: String,
+    },
+    SchedulePrepared {
+        session: u64,
+        request: u64,
+        record: Box<crate::scheduling::Record>,
+        proceed: tokio::sync::oneshot::Sender<bool>,
+    },
+    ScheduleFailed {
+        session: u64,
+        request: u64,
+        chat: ChatId,
+        error: String,
+    },
+    ScheduleSettled {
+        session: u64,
+        request: u64,
+        chat: ChatId,
+        key_id: String,
+        from: crate::scheduling::State,
+        to: crate::scheduling::State,
+        error: Option<String>,
+    },
     SendText {
         chat: ChatId,
         text: String,
@@ -1337,6 +1373,15 @@ pub enum Command {
 
 #[derive(Debug)]
 pub enum Event {
+    ScheduledList {
+        chat: ChatId,
+        result: Result<Vec<crate::scheduling::Summary>, String>,
+    },
+    ScheduleFinished {
+        request: u64,
+        chat: ChatId,
+        result: Result<crate::scheduling::State, String>,
+    },
     Blocklist {
         state: crate::blocking::Blocklist,
         error: Option<crate::blocking::Failure>,
