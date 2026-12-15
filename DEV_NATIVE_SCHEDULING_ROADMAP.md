@@ -15,9 +15,56 @@ replies or external API. Do not copy upstream dependency implementations.
   saved per-account custom offset, account-scoped encrypted recovery record,
   native prepare/publish/unschedule, server post status and explicit cancellation.
   Never re-send an uncertain publication automatically.
-- Protocol pin: 8d17998 in whatsapp-rust already includes #2196 and #2204.
-  Later cancellation/phash fixes (#2250, #2253, #2361) must be evaluated before
-  a stable release; no dependency bump is made yet.
+- Protocol pin: 29ac459e06cabb8f50ae2f947e510b8f3d69c63a, exactly four
+  commits beyond 8d17998, including #2250 and #2253 cancellation/ACK repairs.
+  The compared SDK revisions contain no Cargo manifest/lockfile changes.
+  Cargo.toml and the Git source entries of Cargo.lock were advanced together;
+  cargo check --locked is still required. #2361 is not imported.
+- Second review completed in code: mixed Muse responses, bounded historical
+  recovery in 16-row pages, tolerant JSON decoding, schedule rendering
+  without full-list copies (40 rows per page), dialog/worker failure handling,
+  elapsed delivery indicators, PN/LID mapping and original group author,
+  local settlement retry via the existing worker tick, duplicate cancellation
+  prevention, non-success post reconciliation, and active/terminal separation.
+- Initial conditional-reveal reception: account-encrypted inbox and release
+  tables, matching of reveal ID/chat/time, out-of-order arrival, restart
+  recovery, SDK-authenticated opening only after server release and due time,
+  cancellation tombstones, alias mapping, and key/ciphertext removal after
+  processing. Live MESSAGE_UNSCHEDULE from another own device reconciles
+  existing outgoing records. Normal chat notifications use the archive path,
+  not protocol actions from the opened body.
+- The incoming SQL predicates were exercised separately with synthetic SQLite
+  fixtures for both arrival orders, future time, mismatched chat/timestamp,
+  cancellation, duplicate consumed key and invalid key size. This is not a
+  Rust compilation, full unit test run, or WhatsApp live verification.
+
+## Review commits (15 Dec 2026)
+
+- 0f8ed5f: mixed replies, schedule state and dialog recovery.
+- ea04851: SDK pin and schedule UI borrow fix.
+- b230777: no repeated uncertain cancellation.
+- dddf94c: bounded Muse recovery and schema compatibility.
+- 1d833dc: original group author and local settlement retry.
+- a592858: incoming encrypted envelopes and authorized reveal.
+- 1860790: recover persistent local writes during the session, protect
+  cancellation barriers across aliases.
+
+## Remaining blockers
+
+- The Windows laptop appeared online but Desktop Commander did not answer
+  the terminal request. No Rust build or test suite has run.
+- Own-device history and phone-created schedules still need dedicated
+  integration; history classification deliberately hides sealed bodies
+  rather than showing them before authorization. Live receive/cancel is
+  implemented but must be tested with actual protocol events.
+- Verify sender-side chat display after a server post, cancellation replay
+  across history, recovery after a crash during a failed SQLite settlement,
+  terminal outgoing key/payload retention and bounded tombstone cleanup.
+- Muse edited history, task notifications and additional structured content
+  require verified schema evidence; never recover stale edits or execute bot
+  actions. Local-time direct conversion and server-specific window remain.
+- Do not merge main, publish releases, access private chat archives or run a
+  live-account send without explicit validation and consent.
 
 ## Gate before any release
 
@@ -35,9 +82,9 @@ replies or external API. Do not copy upstream dependency implementations.
    server acknowledgement and the phone's scheduled list, restart ZapFast,
    test actual delivery with ZapFast closed, and test a separate cancellation.
    Verify recipient visibility and time zone. Unknown ACKs must remain unknown.
-5. Implement/reconcile own-device history and incoming conditional reveal,
-   out-of-order notifications, post receipts after offline periods, and
-   canonical JID aliases. Do not declare complete cross-device support until
+5. Validate live conditional reveal/cancellation and out-of-order notices;
+   implement own-device history and complete phone-created schedule import,
+   post receipts after offline periods, and canonical JID reconciliation. Do not declare complete cross-device support until
    tested. Validate group cancellation after checking the newer SDK fixes.
 6. Only after regression and real-account tests, consider a new stable build.
 
