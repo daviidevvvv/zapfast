@@ -29,19 +29,24 @@ impl NativeFocus {
         }
     }
 
-    /// Repair only a false negative confirmed by Win32. Never activate a
-    /// background window or move focus away from a native menu/dialog.
+    /// Reconcile the foreground root's real keyboard focus with egui. A
+    /// foreground window can temporarily have no keyboard target at all.
+    /// Restore that target only after a direct user interaction, never while
+    /// another native control, menu, dialog or move/resize loop owns focus.
     pub(super) fn reconcile(&mut self, input: &mut RawInput) {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::{
-            GUI_INMENUMODE, GUI_POPUPMENUMODE, GUI_SYSTEMMENUMODE, GUITHREADINFO,
-            GetForegroundWindow, GetGUIThreadInfo,
+            GUI_INMENUMODE, GUI_INMOVESIZE, GUI_POPUPMENUMODE, GUI_SYSTEMMENUMODE, GUITHREADINFO,
+            GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId,
         };
-        let viewport_unfocused = input
-            .viewports
-            .get(&input.viewport_id)
-            .is_some_and(|viewport| viewport.focused == Some(false));
-        if input.focused && !viewport_unfocused {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            GetActiveWindow, GetFocus, SetFocus,
+        };
+
+        if input.viewport_id != egui::ViewportId::ROOT {
+            return;
+        }
+        if !focus_repair_needed(input) {
             self.reported_disagreement = false;
             return;
         }
@@ -53,71 +58,148 @@ impl NativeFocus {
             cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
             ..Default::default()
         };
-        // SAFETY: hwnd belongs to this window, and info is an initialized
-        // Win32 buffer. These APIs only query OS state.
-        let (foreground, valid) = unsafe {
-            (
-                GetForegroundWindow() == hwnd,
-                GetGUIThreadInfo(0, &mut info).is_ok(),
-            )
+        // Query our window's GUI thread rather than whichever thread happens
+        // to be foreground when GetGUIThreadInfo(0) runs. GetFocus and
+        // GetActiveWindow then confirm ownership on our UI thread.
+        let (foreground, valid, active, focus) = unsafe {
+            let foreground = GetForegroundWindow() == hwnd;
+            let thread = GetWindowThreadProcessId(hwnd, None);
+            let valid = thread != 0 && GetGUIThreadInfo(thread, &mut info).is_ok();
+            (foreground, valid, GetActiveWindow(), GetFocus())
         };
-        let native_menu = valid
-            && info.flags.0 & (GUI_INMENUMODE.0 | GUI_SYSTEMMENUMODE.0 | GUI_POPUPMENUMODE.0) != 0;
-        let native_focus = foreground
-            && valid
-            && info.hwndActive == hwnd
-            && info.hwndFocus == hwnd
-            && !native_menu;
-        let corrected = repair_false_negative_focus(input, native_focus);
-        let keyboard_input = input.events.iter().any(|event| {
+        let busy = valid
+            && info.flags.0
+                & (GUI_INMENUMODE.0
+                    | GUI_SYSTEMMENUMODE.0
+                    | GUI_POPUPMENUMODE.0
+                    | GUI_INMOVESIZE.0)
+                != 0;
+        let active_root = active == hwnd.0;
+        let target = if focus == hwnd.0 {
+            KeyboardTarget::Root
+        } else if focus.is_null() && valid && info.hwndFocus.0.is_null() {
+            KeyboardTarget::Missing
+        } else {
+            KeyboardTarget::Other
+        };
+        let interaction = input.events.iter().any(|event| {
             matches!(
                 event,
-                Event::Key { pressed: true, .. } | Event::Text(_) | Event::Ime(_)
+                Event::Key { pressed: true, .. }
+                    | Event::Text(_)
+                    | Event::Ime(_)
+                    | Event::PointerButton {
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        ..
+                    }
             )
         });
-        if (corrected || keyboard_input) && !self.reported_disagreement {
-            // Diagnostics contain only focus flags, never keys or message text.
+        let action = focus_action(foreground, active_root, valid, busy, target, interaction);
+        let restored = if action == FocusAction::RestoreNative {
+            // Recheck immediately before the sole native mutation. SetFocus
+            // does not activate a background window, and is only attempted
+            // for a missing keyboard target in the active root.
+            unsafe {
+                if GetForegroundWindow() == hwnd
+                    && GetActiveWindow() == hwnd.0
+                    && GetFocus().is_null()
+                {
+                    SetFocus(hwnd.0);
+                    GetFocus() == hwnd.0 && GetForegroundWindow() == hwnd
+                } else {
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        let corrected =
+            repair_false_negative_focus(input, action == FocusAction::RepairEgui || restored);
+        if (corrected || interaction) && !self.reported_disagreement {
+            // Only focus flags; never keystrokes, text or window titles.
             log::warn!(
-                "windows keyboard focus: foreground={foreground} native_focus={native_focus} native_menu={native_menu} corrected={corrected}"
+                "windows keyboard focus: foreground={foreground} active_root={active_root} gui_valid={valid} native_busy={busy} target={target:?} action={action:?} restored={restored} corrected={corrected}"
             );
             self.reported_disagreement = true;
         }
     }
 }
 
-/// Keep both egui focus representations consistent when the real window has
-/// the keyboard. Leave all text, shortcuts and IME events untouched.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyboardTarget {
+    Root,
+    Missing,
+    Other,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FocusAction {
+    None,
+    RepairEgui,
+    RestoreNative,
+}
+
+/// No focus stealing: native restoration requires confirmed missing focus
+/// in our active foreground root, a valid GUI snapshot and user interaction.
+#[cfg(any(windows, test))]
+fn focus_action(
+    foreground: bool,
+    active_root: bool,
+    gui_valid: bool,
+    busy: bool,
+    target: KeyboardTarget,
+    interaction: bool,
+) -> FocusAction {
+    if !foreground || !active_root || !gui_valid || busy {
+        return FocusAction::None;
+    }
+    match target {
+        KeyboardTarget::Root => FocusAction::RepairEgui,
+        KeyboardTarget::Missing if interaction => FocusAction::RestoreNative,
+        KeyboardTarget::Missing | KeyboardTarget::Other => FocusAction::None,
+    }
+}
+
+#[cfg(any(windows, test))]
+fn latest_focus_event(input: &RawInput) -> Option<bool> {
+    input.events.iter().rev().find_map(|event| match event {
+        Event::WindowFocused(focused) => Some(*focused),
+        _ => None,
+    })
+}
+
+#[cfg(any(windows, test))]
+fn focus_repair_needed(input: &RawInput) -> bool {
+    !input.focused
+        || input
+            .viewports
+            .get(&input.viewport_id)
+            .is_some_and(|viewport| viewport.focused == Some(false))
+        || latest_focus_event(input) == Some(false)
+}
+
+/// Keep both egui focus representations and the latest focus event consistent
+/// when the real window has the keyboard. Leave text, shortcuts and IME intact.
 #[cfg(any(windows, test))]
 fn repair_false_negative_focus(input: &mut RawInput, native_focus: bool) -> bool {
-    if !native_focus || input.viewport_id != egui::ViewportId::ROOT {
+    if !native_focus || input.viewport_id != egui::ViewportId::ROOT || !focus_repair_needed(input) {
         return false;
     }
     let raw_unfocused = !input.focused;
-    let viewport_unfocused = input
-        .viewports
-        .get(&input.viewport_id)
-        .is_some_and(|viewport| viewport.focused == Some(false));
-    if !raw_unfocused && !viewport_unfocused {
-        return false;
-    }
+    let last_event = latest_focus_event(input);
     input.focused = true;
     if let Some(viewport) = input.viewports.get_mut(&input.viewport_id) {
         viewport.focused = Some(true);
     }
-    if raw_unfocused
-        && !matches!(
-            input
-                .events
-                .iter()
-                .rev()
-                .find(|event| matches!(event, Event::WindowFocused(_))),
-            Some(Event::WindowFocused(true))
-        )
-    {
+    if last_event == Some(false) || (raw_unfocused && last_event != Some(true)) {
         input.events.push(Event::WindowFocused(true));
     }
     true
 }
+
 #[cfg(windows)]
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyboardLayout, MAPVK_VSC_TO_VK_EX, MapVirtualKeyExW, ToUnicodeEx, VK_CONTROL, VK_LCONTROL,
@@ -239,6 +321,52 @@ mod tests {
         assert!(repair_false_negative_focus(&mut input, true));
         assert_eq!(input.viewports[&egui::ViewportId::ROOT].focused, Some(true));
         assert!(input.events.is_empty());
+    }
+
+    #[test]
+    fn native_focus_restores_missing_target_only_after_user_interaction() {
+        use FocusAction::*;
+        use KeyboardTarget::*;
+        assert_eq!(
+            focus_action(true, true, true, false, Missing, true),
+            RestoreNative
+        );
+        assert_eq!(focus_action(true, true, true, false, Missing, false), None);
+        assert_eq!(
+            focus_action(true, true, true, false, Root, false),
+            RepairEgui
+        );
+        assert_eq!(focus_action(true, true, true, false, Other, true), None);
+    }
+
+    #[test]
+    fn native_focus_never_restores_background_or_busy_native_windows() {
+        use FocusAction::*;
+        use KeyboardTarget::*;
+        for target in [Root, Missing, Other] {
+            assert_eq!(focus_action(false, true, true, false, target, true), None);
+            assert_eq!(focus_action(true, false, true, false, target, true), None);
+            assert_eq!(focus_action(true, true, false, false, target, true), None);
+            assert_eq!(focus_action(true, true, true, true, target, true), None);
+        }
+    }
+
+    #[test]
+    fn native_focus_repairs_a_stale_loss_event_even_with_true_focus_flags() {
+        let mut input = RawInput {
+            events: vec![Event::WindowFocused(false), Event::Text("abc".into())],
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .focused = Some(true);
+        assert!(repair_false_negative_focus(&mut input, true));
+        assert_eq!(latest_focus_event(&input), Some(true));
+        assert!(input.focused);
+        assert_eq!(input.events[1], Event::Text("abc".into()));
+        assert!(!repair_false_negative_focus(&mut input, true));
     }
 
     #[test]
