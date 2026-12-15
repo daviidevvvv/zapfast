@@ -24,6 +24,11 @@ pub(super) fn invoked(base: &wa::Message) -> Option<&wa::Message> {
         .map(|inner| inner.base_message())
 }
 
+/// Only a placeholder produced by the bot parser needs a retained edit body.
+pub(super) fn is_unreadable(content: &Content) -> bool {
+    matches!(content, Content::Unsupported { what } if what == UNREADABLE)
+}
+
 /// A rich response as the text it reads as.
 pub(super) fn content(reply: &AIRichResponseMessage) -> Content {
     let mut parts: Vec<String> = reply.submessages.iter().filter_map(part).collect();
@@ -127,19 +132,35 @@ fn unified_parts_compat(data: &[u8], max_text: usize) -> Option<Vec<String>> {
     let mut parts = Vec::new();
     let mut total = 0usize;
     for section in response.get("sections")?.as_array()? {
-        let Some(layout) = section.get("view_model") else { continue; };
+        let Some(layout) = section.get("view_model") else {
+            continue;
+        };
         let single = layout.get("primitive").into_iter();
-        let multiple = layout.get("primitives").and_then(serde_json::Value::as_array).into_iter().flatten();
+        let multiple = layout
+            .get("primitives")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten();
         for primitive in single.chain(multiple) {
-            if !matches!(primitive.get("__typename").and_then(serde_json::Value::as_str),
-                Some("FOATextPrimitive" | "GenAIMarkdownTextUXPrimitive")) {
+            if !matches!(
+                primitive
+                    .get("__typename")
+                    .and_then(serde_json::Value::as_str),
+                Some("FOATextPrimitive" | "GenAIMarkdownTextUXPrimitive")
+            ) {
                 continue;
             }
-            let Some(text) = primitive.get("text").and_then(serde_json::Value::as_str) else { continue; };
+            let Some(text) = primitive.get("text").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
             let text = text.trim();
-            if text.is_empty() { continue; }
+            if text.is_empty() {
+                continue;
+            }
             total = total.checked_add(text.len())?.checked_add(2)?;
-            if total > max_text { return None; }
+            if total > max_text {
+                return None;
+            }
             parts.push(text.to_owned());
         }
     }
@@ -324,7 +345,10 @@ mod tests {
             br#"{"sections":[{"view_model":{"primitives":[{"__typename":"FOATextPrimitive","text":"Legacy"},{"__typename":"GenAIMarkdownTextUXPrimitive","text":"New paragraph"},{"__typename":"FOATextPrimitive","text":"New paragraph"},{"__typename":"GenAIFooterActionPrimitive","text":"Not an action to execute"}]}}]}"#.to_vec(),
             vec![text("Legacy")],
         );
-        assert_eq!(classify(&message), Some(Content::text("Legacy\n\nNew paragraph")));
+        assert_eq!(
+            classify(&message),
+            Some(Content::text("Legacy\n\nNew paragraph"))
+        );
     }
 
     #[test]

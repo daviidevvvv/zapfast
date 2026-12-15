@@ -220,38 +220,38 @@ impl Form {
     }
 
     pub fn timestamp(&self) -> Result<i64, &'static str> {
-        let date = self.date.parse::<jiff::civil::Date>().map_err(|_| "Enter a valid date (YYYY-MM-DD)")?;
+        let date = self
+            .date
+            .parse::<jiff::civil::Date>()
+            .map_err(|_| "Enter a valid date (YYYY-MM-DD)")?;
         resolve_local(date, self.hour, self.minute, jiff::tz::TimeZone::system())
     }
 }
 
 /// Resolve a local wall-clock minute explicitly. On a daylight-saving gap or
 /// fold the user must choose another minute rather than silently sending early
-/// or late. This bounded scan runs only when confirming the dialog.
+/// or late. Use the time zone's direct ambiguity-aware conversion.
 fn resolve_local(
-    date: jiff::civil::Date, hour: i8, minute: i8, zone: jiff::tz::TimeZone,
+    date: jiff::civil::Date,
+    hour: i8,
+    minute: i8,
+    zone: jiff::tz::TimeZone,
 ) -> Result<i64, &'static str> {
     if !(0..24).contains(&hour) || !(0..60).contains(&minute) {
         return Err("Enter a valid time");
     }
-    let start = date.to_zoned_datetime(zone.clone()).ok()
-        .and_then(|z| z.start_of_day().ok())
-        .ok_or("Date is outside the supported range")?.timestamp().as_second();
-    let end = date.tomorrow().ok()
-        .and_then(|d| d.to_zoned_datetime(zone.clone()).ok())
-        .and_then(|z| z.start_of_day().ok())
-        .ok_or("Date is outside the supported range")?.timestamp().as_second();
-    let mut matched = None;
-    for at in (start..end).step_by(60) {
-        let Ok(stamp) = jiff::Timestamp::from_second(at) else { continue; };
-        let local = stamp.to_zoned_datetime(zone.clone());
-        if local.date() == date && local.hour() == hour && local.minute() == minute {
-            if matched.replace(at).is_some() {
-                return Err("This time occurs twice because the clock changes; choose another minute");
-            }
+    use jiff::tz::AmbiguousOffset;
+    let candidate = zone.to_ambiguous_timestamp(date.at(hour, minute, 0, 0));
+    match candidate.offset() {
+        AmbiguousOffset::Gap { .. } => Err("This time does not exist in the local time zone"),
+        AmbiguousOffset::Fold { .. } => {
+            Err("This time occurs twice because the clock changes; choose another minute")
         }
+        _ => candidate
+            .unambiguous()
+            .map(|stamp| stamp.as_second())
+            .map_err(|_| "Date is outside the supported range"),
     }
-    matched.ok_or("This time does not exist in the local time zone")
 }
 
 pub struct Pending {
@@ -296,9 +296,18 @@ mod tests {
     #[test]
     fn elapsed_schedules_are_not_displayed_as_confirmed_posts() {
         use crate::i18n::Locale;
-        assert_eq!(label_at(Locale::Italian, State::Scheduled, 100, 100), "In attesa di verifica");
-        assert_eq!(label_at(Locale::Italian, State::Scheduled, 101, 100), "Programmato");
-        assert_eq!(label_at(Locale::Italian, State::Posted, 100, 101), "Pubblicato da WhatsApp");
+        assert_eq!(
+            label_at(Locale::Italian, State::Scheduled, 100, 100),
+            "In attesa di verifica"
+        );
+        assert_eq!(
+            label_at(Locale::Italian, State::Scheduled, 101, 100),
+            "Programmato"
+        );
+        assert_eq!(
+            label_at(Locale::Italian, State::Posted, 100, 101),
+            "Pubblicato da WhatsApp"
+        );
     }
 
     #[test]

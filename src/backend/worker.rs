@@ -42,7 +42,6 @@ mod archive_chats;
 mod blocking;
 mod bot_names;
 mod bot_replies;
-mod scheduled;
 mod calls;
 #[cfg(test)]
 mod catch_up_bench;
@@ -53,6 +52,7 @@ mod device_store;
 mod disappearing;
 mod download_folders;
 mod early_events;
+mod scheduled;
 use early_events::WaitingReaction;
 mod favorite_chats;
 mod group_admin;
@@ -2229,6 +2229,8 @@ struct ParsedChat {
     /// Whether the phone reports more available history.
     more_on_phone: Option<bool>,
     messages: Vec<ParsedMessage>,
+    scheduled: Vec<scheduled::HistorySchedule>,
+    unscheduled: Vec<scheduled::HistoryUnschedule>,
     revoked: Vec<String>,
     poll_updates: Vec<HistoryPollUpdate>,
     reactions: Vec<HistoryReaction>,
@@ -3373,7 +3375,7 @@ impl Worker {
     /// message kinds, old edits, or media. The marker is written only if all
     /// database operations succeed.
     fn backfill_bot_replies(&mut self) {
-        const KEY: &str = "bot_replies_unified_v2";
+        const KEY: &str = "bot_replies_unified_v3";
         if self.archive.meta(KEY).ok().flatten().as_deref() == Some("1") {
             return;
         }
@@ -3389,8 +3391,10 @@ impl Worker {
                     break;
                 }
             };
-            if rows.is_empty() { break; }
-            for (rowid, chat, id, raw) in rows {
+            if rows.is_empty() {
+                break;
+            }
+            for (rowid, chat, id, edited, raw) in rows {
                 // Advance even when decoding fails: a permanent unknown
                 // message must not prevent recovery of subsequent pages.
                 after_rowid = rowid;
@@ -3400,7 +3404,10 @@ impl Worker {
                 let Some(content @ Content::Text { .. }) = classify(&message) else {
                     continue;
                 };
-                match self.archive.set_content(&chat, &id, &content, false) {
+                match self
+                    .archive
+                    .recover_bot_reply(&chat, &id, edited, &raw, &content)
+                {
                     Ok(true) => updated += 1,
                     Ok(false) => {}
                     Err(error) => {
@@ -6105,10 +6112,15 @@ impl Worker {
                         if let Some(existing) = &existing {
                             content.keep_local_paths(&existing.content);
                         }
-                        if let Ok(true) = self
-                            .archive
-                            .set_edited_content(&chat, &target, &content, &mentions)
-                        {
+                        let bot_edit_raw =
+                            bot_replies::is_unreadable(&content).then(|| edited.encode_to_vec());
+                        if let Ok(true) = self.archive.set_edited_content_with_bot_raw(
+                            &chat,
+                            &target,
+                            &content,
+                            &mentions,
+                            bot_edit_raw.as_deref(),
+                        ) {
                             self.emit_message(&chat, &target);
                             self.emit_chat(&chat);
                             self.media_changed(
@@ -7251,6 +7263,27 @@ impl Worker {
             if id.ends_with("@broadcast") {
                 continue;
             }
+            // Cancellation tombstones are processed before sealed snapshots,
+            // regardless of the phone's history ordering.
+            for cancellation in std::mem::take(&mut chat.unscheduled) {
+                let sender = if cancellation.from_me {
+                    self.me()
+                } else if let Some(sender) = cancellation.sender {
+                    self.canonical_str(&sender)
+                } else {
+                    continue;
+                };
+                self.receive_unschedule(
+                    &id,
+                    &cancellation.id,
+                    &sender,
+                    cancellation.from_me,
+                    &cancellation.protocol,
+                );
+            }
+            for envelope in std::mem::take(&mut chat.scheduled) {
+                self.receive_history_schedule(envelope);
+            }
             let existing = self.archive.chat(&id).ok().flatten();
             if let Some(through) = self.archive.removal_point(&id).ok().flatten() {
                 chat.messages.retain(|message| message.timestamp > through);
@@ -7521,10 +7554,14 @@ impl Worker {
                         (Content::LiveLocation { .. }, Content::LiveLocation { .. })
                     ) && existing.content != row.content;
                 }
-                if let Err(error) = self
-                    .archive
-                    .insert_message(&row, (!keep_raw).then_some(raw.as_slice()))
-                {
+                let bot_edit_raw =
+                    (!keep_raw && row.edited && bot_replies::is_unreadable(&row.content))
+                        .then_some(raw.as_slice());
+                if let Err(error) = self.archive.insert_message_with_bot_edit(
+                    &row,
+                    (!keep_raw).then_some(raw.as_slice()),
+                    bot_edit_raw,
+                ) {
                     failed += 1;
                     log::warn!("could not store a history message: {error}");
                 } else {
@@ -8286,24 +8323,60 @@ impl Worker {
                 result,
             } => self.poll_voted(chat, message, choices, at, result),
             Command::PollDecoded { vote, choices } => self.poll_decoded(vote, choices),
-            Command::ScheduleText { request, chat, text, at } => {
+            Command::ScheduleText {
+                request,
+                chat,
+                text,
+                at,
+            } => {
                 self.schedule_text(request, chat, text, at);
             }
             Command::LoadSchedules { chat } => self.load_schedules(&chat),
-            Command::CancelSchedule { request, chat, key_id } => {
+            Command::CancelSchedule {
+                request,
+                chat,
+                key_id,
+            } => {
                 self.cancel_schedule(request, chat, key_id);
             }
-            Command::SchedulePrepared { session, request, record, proceed } => {
+            Command::SchedulePrepared {
+                session,
+                request,
+                record,
+                proceed,
+            } => {
                 self.schedule_prepared(session, request, *record, proceed);
             }
-            Command::ScheduleFailed { session, request, chat, error } => {
+            Command::ScheduleFailed {
+                session,
+                request,
+                chat,
+                error,
+            } => {
                 if session == self.account_session {
                     self.schedule_finished(request, &chat, Err(error));
                 }
             }
-            Command::ScheduleSettled { session, request, chat, key_id, from, to, error, wire_author } => {
+            Command::ScheduleSettled {
+                session,
+                request,
+                chat,
+                key_id,
+                from,
+                to,
+                error,
+                wire_author,
+            } => {
                 if session == self.account_session {
-                    self.schedule_settled(request, &chat, &key_id, from, to, error, wire_author.as_deref());
+                    self.schedule_settled(
+                        request,
+                        &chat,
+                        &key_id,
+                        from,
+                        to,
+                        error,
+                        wire_author.as_deref(),
+                    );
                 }
             }
             Command::SendText {
@@ -16065,6 +16138,8 @@ fn parse_conversation(conversation: wa::Conversation) -> ParsedChat {
         ..Default::default()
     };
     let mut messages = Vec::new();
+    let mut scheduled = Vec::new();
+    let mut unscheduled = Vec::new();
     let mut revoked = Vec::new();
     let mut poll_updates = Vec::new();
     let mut reactions = Vec::new();
@@ -16126,8 +16201,31 @@ fn parse_conversation(conversation: wa::Conversation) -> ParsedChat {
         };
         let from_me = key.from_me.unwrap_or(false);
         let timestamp = info.message_timestamp.unwrap_or(0) as i64;
-        newest = newest.max(timestamp);
         let base = original.base_message();
+        if scheduled::is_sealed(original) {
+            if let Some(envelope) =
+                scheduled::history_schedule(&conversation.id, &id, info, original)
+            {
+                scheduled.push(envelope);
+            }
+            continue;
+        }
+        if let Some(protocol) = base.protocol_message.as_option()
+            && protocol.r#type == Some(wa::message::protocol_message::Type::MESSAGE_UNSCHEDULE)
+        {
+            if let Some(target) = protocol.key.as_option().and_then(|key| key.id.clone()) {
+                unscheduled.push(scheduled::HistoryUnschedule {
+                    id: target,
+                    sender: key.participant.clone().or_else(|| {
+                        (!conversation.id.ends_with("@g.us")).then(|| conversation.id.clone())
+                    }),
+                    from_me,
+                    protocol: protocol.clone(),
+                });
+            }
+            continue;
+        }
+        newest = newest.max(timestamp);
         if let Some(protocol) = base.protocol_message.as_option()
             && protocol.r#type == Some(wa::message::protocol_message::Type::MESSAGE_EDIT)
         {
@@ -16468,6 +16566,8 @@ fn parse_conversation(conversation: wa::Conversation) -> ParsedChat {
         lid_jid: conversation.lid_jid.clone(),
         more_on_phone,
         messages,
+        scheduled,
+        unscheduled,
         revoked,
         clips,
         poll_updates,
@@ -17069,19 +17169,91 @@ mod tests {
             row.content = if id == "revoked" {
                 Content::Revoked
             } else {
-                Content::Unsupported { what: "Meta AI reply".into() }
+                Content::Unsupported {
+                    what: "Meta AI reply".into(),
+                }
             };
             row.edited = id == "edited";
-            worker.archive.insert_message(&row, Some(&raw.encode_to_vec())).unwrap();
+            worker
+                .archive
+                .insert_message(&row, Some(&raw.encode_to_vec()))
+                .unwrap();
         }
+        // The latest edited bot body is retained separately from the original
+        // raw message. A later normal edit invalidates this recovery data.
+        let placeholder = Content::Unsupported {
+            what: "Meta AI reply".into(),
+        };
+        let latest = raw.encode_to_vec();
+        let stale = wa::Message::text("Old response").encode_to_vec();
+        for id in ["latest", "superseded"] {
+            let mut row = crate::archive::tests::message(chat, id, 100, false);
+            row.content = placeholder.clone();
+            worker.archive.insert_message(&row, Some(&stale)).unwrap();
+            worker
+                .archive
+                .set_edited_content_with_bot_raw(chat, id, &placeholder, &[], Some(&latest))
+                .unwrap();
+        }
+        worker
+            .archive
+            .set_edited_content(chat, "superseded", &Content::text("Newer edit"), &[])
+            .unwrap();
+        assert!(
+            !worker
+                .archive
+                .recover_bot_reply(chat, "superseded", true, &latest, &Content::text("Stale"))
+                .unwrap()
+        );
         worker.backfill_bot_replies();
-        assert_eq!(worker.archive.message(chat, "plain").unwrap().unwrap().content,
-            Content::text("Recovered answer"));
-        assert!(matches!(worker.archive.message(chat, "edited").unwrap().unwrap().content,
-            Content::Unsupported { .. }));
-        assert_eq!(worker.archive.message(chat, "revoked").unwrap().unwrap().content, Content::Revoked);
+        let recovered = worker.archive.message(chat, "latest").unwrap().unwrap();
+        assert_eq!(recovered.content, Content::text("Recovered answer"));
+        assert!(recovered.edited);
+        assert_eq!(
+            worker
+                .archive
+                .message(chat, "superseded")
+                .unwrap()
+                .unwrap()
+                .content,
+            Content::text("Newer edit")
+        );
+        assert_eq!(
+            worker
+                .archive
+                .message(chat, "plain")
+                .unwrap()
+                .unwrap()
+                .content,
+            Content::text("Recovered answer")
+        );
+        assert!(matches!(
+            worker
+                .archive
+                .message(chat, "edited")
+                .unwrap()
+                .unwrap()
+                .content,
+            Content::Unsupported { .. }
+        ));
+        assert_eq!(
+            worker
+                .archive
+                .message(chat, "revoked")
+                .unwrap()
+                .unwrap()
+                .content,
+            Content::Revoked
+        );
         worker.backfill_bot_replies();
-        assert_eq!(worker.archive.meta("bot_replies_unified_v2").unwrap().as_deref(), Some("1"));
+        assert_eq!(
+            worker
+                .archive
+                .meta("bot_replies_unified_v3")
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
     }
 
     /// A failed derived-row write keeps the album backfill retryable and preserves local paths.
@@ -29153,6 +29325,8 @@ mod chat_removal_tests {
                         edit_id: None,
                     })
                     .collect(),
+                scheduled: Vec::new(),
+                unscheduled: Vec::new(),
                 revoked: Vec::new(),
                 clips: Vec::new(),
                 poll_updates: Vec::new(),

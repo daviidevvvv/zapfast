@@ -120,3 +120,14 @@ References:
 - https://github.com/lucasapolinarioo/zapfast-plus
 - https://github.com/vitorbrex/zapfast/tree/redesign
 - https://github.com/MasterStreet423/zapfast-omarchy
+
+## Local Windows implementation pass (15 Dec 2026)
+
+- Separate local DEV worktree; stable checkout and installed executable untouched.
+- Imported own-device native schedules from live metadata and history; the sender's key only opens the private schedule preview, never authorizes chat delivery.
+- Applied history cancellations before snapshots. Durable server post notes handle out-of-order confirmation; successful publication can file the original own-device message locally at its due time, without a second network send.
+- Authenticated release keys may recover after a corrupt key; consumed/cancelled barriers remain. Terminal crypto payloads are cleared after consumption or a seven-day grace for definitive cancellation/rejection; uncertain schedules and history remain.
+- Replaced the minute-by-minute local-time scan with Jiff's direct ambiguity-aware conversion (DST gaps/folds rejected).
+- Muse migration v3 retains only authoritative unreadable edited bot bodies separately from the original message payload; conditional reclassification preserves edited/revoked state and refuses stale bytes. Existing older edits whose latest body was never stored require history resync.
+- Added Rust regression fixtures using actual SDK-sealed test messages, archive persistence, out-of-order post/cancellation, payload retention and edited bot recovery.
+- Local verification: all five SQLite smoke-test groups passed using exact SQL extracted from source against synthetic in-memory tables; rustfmt completed and git diff --check passed. Windows cargo check --locked --tests started with pinned Rust 1.98.0. No real account data accessed, no live messages sent. Full Rust build/tests and live multi-device behavior still require confirmation.

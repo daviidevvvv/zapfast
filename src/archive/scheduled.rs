@@ -1,7 +1,7 @@
 //! Durable native schedules. All rows use the account's encrypted archive.
 
 use super::{Archive, Result};
-use crate::scheduling::{ReceivedEnvelope, ReleasedEnvelope, Record, State, Summary};
+use crate::scheduling::{ReceivedEnvelope, Record, ReleasedEnvelope, State, Summary};
 use rusqlite::{OptionalExtension, Row, params};
 
 pub(super) const SCHEMA: &str = "
@@ -20,6 +20,8 @@ pub(super) const SCHEMA: &str = "
     );
     CREATE INDEX IF NOT EXISTS native_schedules_chat_at
         ON native_schedules(chat, scheduled_at);
+    CREATE INDEX IF NOT EXISTS native_schedule_terminal_payload
+        ON native_schedules(state, scheduled_at) WHERE length(envelope) > 0;
     CREATE TABLE IF NOT EXISTS native_schedule_inbox (
         key_id TEXT PRIMARY KEY NOT NULL,
         chat TEXT NOT NULL,
@@ -38,6 +40,11 @@ pub(super) const SCHEMA: &str = "
         scheduled_at INTEGER,
         received_at INTEGER NOT NULL,
         reveal_key BLOB CHECK(reveal_key IS NULL OR length(reveal_key) = 32)
+    );
+    CREATE TABLE IF NOT EXISTS native_schedule_posts (
+        key_id TEXT PRIMARY KEY NOT NULL,
+        success INTEGER NOT NULL,
+        received_at INTEGER NOT NULL
     );
     CREATE TABLE IF NOT EXISTS native_schedule_unscheduled (
         chat TEXT NOT NULL,
@@ -77,14 +84,57 @@ impl Archive {
     /// The release may arrive before the encrypted message. A duplicate
     /// cannot overwrite a previously consumed key or its original metadata.
     pub(crate) fn hold_schedule_reveal(
-        &self, key_id: &str, chat: Option<&str>, at: Option<i64>, received_at: i64, key: &[u8; 32],
+        &self,
+        key_id: &str,
+        chat: Option<&str>,
+        at: Option<i64>,
+        received_at: i64,
+        key: &[u8; 32],
     ) -> Result<()> {
         self.connection.execute(
-            "INSERT OR IGNORE INTO native_schedule_reveals
-             (key_id, chat, scheduled_at, received_at, reveal_key) VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO native_schedule_reveals
+             (key_id, chat, scheduled_at, received_at, reveal_key) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(key_id) DO UPDATE SET
+                 reveal_key = excluded.reveal_key,
+                 chat = COALESCE(native_schedule_reveals.chat, excluded.chat),
+                 scheduled_at = COALESCE(native_schedule_reveals.scheduled_at, excluded.scheduled_at)
+             WHERE native_schedule_reveals.reveal_key IS NOT NULL
+               AND (native_schedule_reveals.chat IS NULL OR excluded.chat IS NULL OR native_schedule_reveals.chat = excluded.chat)
+               AND (native_schedule_reveals.scheduled_at IS NULL OR excluded.scheduled_at IS NULL OR native_schedule_reveals.scheduled_at = excluded.scheduled_at)",
             params![key_id, chat, at, received_at, key.as_slice()],
         )?;
         Ok(())
+    }
+
+    /// A corrupt release key is not a cancellation or a consumed message.
+    /// Keep the envelope and allow an authentic later release to recover it.
+    pub(crate) fn forget_invalid_schedule_key(&self, key_id: &str) -> Result<()> {
+        self.connection.execute(
+            "DELETE FROM native_schedule_reveals WHERE key_id = ?1 AND reveal_key IS NOT NULL",
+            [key_id],
+        )?;
+        Ok(())
+    }
+
+    /// Retire crypto payloads only after confirmed delivery, or after a
+    /// rejected/confirmed-cancelled schedule has passed a seven-day grace.
+    /// Keep the history row and replay barriers; never scrub uncertain work.
+    pub(crate) fn prune_schedule_payloads(&self, now: i64) -> Result<usize> {
+        self.connection.execute(
+            "UPDATE native_schedules SET reveal_key = zeroblob(32), envelope = X''
+             WHERE key_id IN (SELECT key_id FROM native_schedules
+                WHERE length(envelope) > 0 AND
+                 ((state = ?1 AND EXISTS (SELECT 1 FROM native_schedule_reveals r
+                     WHERE r.key_id = native_schedules.key_id AND r.reveal_key IS NULL))
+                  OR (state IN (?2, ?3) AND scheduled_at <= ?4))
+                LIMIT 64)",
+            params![
+                State::Posted.code(),
+                State::Cancelled.code(),
+                State::Rejected.code(),
+                now.saturating_sub(7 * 86400)
+            ],
+        )
     }
 
     pub(crate) fn ready_schedule_keys(&self, now: i64) -> Result<Vec<String>> {
@@ -102,7 +152,11 @@ impl Archive {
         rows.collect()
     }
 
-    pub(crate) fn released_schedule(&self, key_id: &str, now: i64) -> Result<Option<ReleasedEnvelope>> {
+    pub(crate) fn released_schedule(
+        &self,
+        key_id: &str,
+        now: i64,
+    ) -> Result<Option<ReleasedEnvelope>> {
         self.connection.query_row(
             "SELECT e.key_id, e.chat, e.sender, e.message_id, e.from_me, e.push_name,
                     e.scheduled_at, e.raw, COALESCE(e.scheduled_at, r.scheduled_at, r.received_at), r.reveal_key
@@ -144,14 +198,23 @@ impl Archive {
             "UPDATE native_schedule_reveals SET reveal_key = NULL, chat = NULL, scheduled_at = NULL WHERE key_id = ?1",
             [key_id],
         )?;
-        self.connection.execute("DELETE FROM native_schedule_inbox WHERE key_id = ?1", [key_id])?;
+        self.connection.execute(
+            "DELETE FROM native_schedule_inbox WHERE key_id = ?1",
+            [key_id],
+        )?;
         batch.commit()?;
         Ok(())
     }
 
     /// Only a protocol cancellation from the same chat and author is allowed
     /// to remove the pending envelope. Record even an out-of-order cancellation.
-    pub(crate) fn cancel_received_schedule(&self, chat: &str, id: &str, sender: &str, now: i64) -> Result<()> {
+    pub(crate) fn cancel_received_schedule(
+        &self,
+        chat: &str,
+        id: &str,
+        sender: &str,
+        now: i64,
+    ) -> Result<()> {
         let batch = super::Batch::begin(&self.connection)?;
         self.connection.execute(
             "INSERT OR IGNORE INTO native_schedule_unscheduled(chat, message_id, sender) VALUES (?1, ?2, ?3)",
@@ -182,6 +245,110 @@ impl Archive {
             "UPDATE native_schedules SET state = ?3 WHERE chat = ?1 AND message_id = ?2 AND state IN (0,1,2,3,4)",
             params![chat, id, State::Cancelled.code()],
         ).map(|changed| changed != 0)
+    }
+
+    /// Import a schedule authored on an authenticated linked device. Old
+    /// snapshots can enrich the wire author but must not reopen a terminal
+    /// record or undo an in-flight cancellation.
+    pub(crate) fn import_own_schedule(&self, record: &Record, sender: &str) -> Result<bool> {
+        self.connection.execute(
+            "INSERT INTO native_schedules
+             (key_id, chat, wire_chat, message_id, scheduled_at, text, state, reveal_key, envelope, wire_author)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10
+             WHERE NOT EXISTS (SELECT 1 FROM native_schedule_unscheduled
+                 WHERE chat = ?2 AND message_id = ?4 AND sender = ?11)
+               AND NOT EXISTS (SELECT 1 FROM native_schedule_reveals
+                 WHERE key_id = ?1 AND reveal_key IS NULL)
+             ON CONFLICT(key_id) DO UPDATE SET
+                 wire_author = COALESCE(native_schedules.wire_author, excluded.wire_author)
+             WHERE native_schedules.chat = excluded.chat
+               AND native_schedules.message_id = excluded.message_id
+               AND native_schedules.scheduled_at = excluded.scheduled_at
+               AND native_schedules.reveal_key = excluded.reveal_key
+               AND native_schedules.envelope = excluded.envelope",
+            params![record.summary.key_id, record.summary.chat, record.wire_chat,
+                record.message_id, record.summary.at, record.summary.text,
+                record.summary.state.code(), record.reveal_key.as_slice(), record.envelope,
+                record.wire_author, sender],
+        ).map(|changed| changed != 0)
+    }
+
+    /// The server may confirm publication before the matching own-device
+    /// envelope arrives. Retain the outcome and prefer positive evidence.
+    pub(crate) fn remember_schedule_post(
+        &self,
+        key_id: &str,
+        success: bool,
+        now: i64,
+    ) -> Result<()> {
+        self.connection.execute(
+            "INSERT INTO native_schedule_posts(key_id, success, received_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key_id) DO UPDATE SET success = MAX(success, excluded.success)",
+            params![key_id, success, now],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn pending_schedule_posts(&self) -> Result<Vec<(String, bool)>> {
+        let mut stmt = self.connection.prepare(
+            "SELECT p.key_id, p.success FROM native_schedule_posts p
+             JOIN native_schedules s USING(key_id) ORDER BY p.received_at LIMIT 32",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect()
+    }
+
+    /// For our own schedule only, a positive post notice authorizes opening
+    /// its locally retained envelope at the scheduled time. No network send.
+    pub(crate) fn apply_schedule_post(
+        &self,
+        record: &Record,
+        success: bool,
+        sender: &str,
+        now: i64,
+    ) -> Result<()> {
+        let batch = super::Batch::begin(&self.connection)?;
+        if success {
+            self.mark_schedule_posted(&record.summary.key_id)?;
+            if !record.envelope.is_empty() {
+                let envelope = ReceivedEnvelope {
+                    key_id: record.summary.key_id.clone(),
+                    chat: record.summary.chat.clone(),
+                    sender: sender.to_owned(),
+                    message_id: record.message_id.clone(),
+                    from_me: true,
+                    push_name: String::new(),
+                    at: Some(record.summary.at),
+                    raw: record.envelope.clone(),
+                };
+                self.hold_received_schedule(&envelope)?;
+                let held: bool = self.connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM native_schedule_inbox
+                        WHERE key_id = ?1 AND chat = ?2 AND message_id = ?3 AND from_me = 1
+                        AND NOT EXISTS (SELECT 1 FROM native_schedule_unscheduled c
+                            WHERE c.chat = native_schedule_inbox.chat AND c.message_id = native_schedule_inbox.message_id AND c.sender = native_schedule_inbox.sender))",
+                    params![record.summary.key_id, record.summary.chat, record.message_id],
+                    |row| row.get(0),
+                )?;
+                if held {
+                    self.hold_schedule_reveal(
+                        &record.summary.key_id,
+                        Some(&record.summary.chat),
+                        Some(record.summary.at),
+                        now,
+                        &record.reveal_key,
+                    )?;
+                }
+            }
+        } else {
+            self.mark_schedule_post_uncertain(&record.summary.key_id)?;
+        }
+        self.connection.execute(
+            "DELETE FROM native_schedule_posts WHERE key_id = ?1",
+            [&record.summary.key_id],
+        )?;
+        batch.commit()?;
+        Ok(())
     }
 
     /// Insert before the first network write. A collision is not a retry.
@@ -236,44 +403,52 @@ impl Archive {
     }
 
     pub(crate) fn schedule_record(&self, key_id: &str) -> Result<Option<Record>> {
-        self.connection.query_row(
-            "SELECT key_id, chat, scheduled_at, text, state,
+        self.connection
+            .query_row(
+                "SELECT key_id, chat, scheduled_at, text, state,
                     wire_chat, message_id, reveal_key, envelope, wire_author
              FROM native_schedules WHERE key_id = ?1",
-            [key_id],
-            |row| {
-                let key = zeroize::Zeroizing::new(row.get::<_, Vec<u8>>(7)?);
-                let reveal_key = key.as_slice().try_into().map_err(|_| {
-                    rusqlite::Error::InvalidColumnType(
-                        7, "reveal_key".into(), rusqlite::types::Type::Blob,
-                    )
-                })?;
-                Ok(Record {
-                    summary: summary(row)?,
-                    wire_chat: row.get(5)?,
-                    wire_author: row.get(9)?,
-                    message_id: row.get(6)?,
-                    reveal_key,
-                    envelope: row.get(8)?,
-                })
-            },
-        ).optional()
+                [key_id],
+                |row| {
+                    let key = zeroize::Zeroizing::new(row.get::<_, Vec<u8>>(7)?);
+                    let reveal_key = key.as_slice().try_into().map_err(|_| {
+                        rusqlite::Error::InvalidColumnType(
+                            7,
+                            "reveal_key".into(),
+                            rusqlite::types::Type::Blob,
+                        )
+                    })?;
+                    Ok(Record {
+                        summary: summary(row)?,
+                        wire_chat: row.get(5)?,
+                        wire_author: row.get(9)?,
+                        message_id: row.get(6)?,
+                        reveal_key,
+                        envelope: row.get(8)?,
+                    })
+                },
+            )
+            .optional()
     }
 
     /// Compare-and-set: a delayed task cannot overwrite a newer server event.
-    pub(crate) fn transition_schedule(
-        &self, key_id: &str, from: State, to: State,
-    ) -> Result<bool> {
-        self.connection.execute(
-            "UPDATE native_schedules SET state = ?3 WHERE key_id = ?1 AND state = ?2",
-            params![key_id, from.code(), to.code()],
-        ).map(|changed| changed != 0)
+    pub(crate) fn transition_schedule(&self, key_id: &str, from: State, to: State) -> Result<bool> {
+        self.connection
+            .execute(
+                "UPDATE native_schedules SET state = ?3 WHERE key_id = ?1 AND state = ?2",
+                params![key_id, from.code(), to.code()],
+            )
+            .map(|changed| changed != 0)
     }
 
     /// Persist the original sender even if a post notice has already
     /// advanced the state. Both database writes are atomic.
     pub(crate) fn settle_schedule_with_author(
-        &self, key_id: &str, from: State, to: State, author: Option<&str>,
+        &self,
+        key_id: &str,
+        from: State,
+        to: State,
+        author: Option<&str>,
     ) -> Result<bool> {
         let batch = super::Batch::begin(&self.connection)?;
         if let Some(author) = author {
@@ -291,19 +466,28 @@ impl Archive {
     /// delivery. Mark the pending publication as uncertain, preserving a later
     /// SUCCESS and not overriding completed or cancellation states.
     pub(crate) fn mark_schedule_post_uncertain(&self, key_id: &str) -> Result<bool> {
-        self.connection.execute(
-            "UPDATE native_schedules SET state = ?2 WHERE key_id = ?1 AND state IN (?3, ?4)",
-            params![key_id, State::Uncertain.code(), State::Publishing.code(), State::Scheduled.code()],
-        ).map(|changed| changed != 0)
+        self.connection
+            .execute(
+                "UPDATE native_schedules SET state = ?2 WHERE key_id = ?1 AND state IN (?3, ?4)",
+                params![
+                    key_id,
+                    State::Uncertain.code(),
+                    State::Publishing.code(),
+                    State::Scheduled.code()
+                ],
+            )
+            .map(|changed| changed != 0)
     }
 
     /// A positive post event is stronger than a publication/cancel ACK. Keep
     /// the row for now so a duplicate notification is idempotent.
     pub(crate) fn mark_schedule_posted(&self, key_id: &str) -> Result<bool> {
-        self.connection.execute(
-            "UPDATE native_schedules SET state = ?2 WHERE key_id = ?1 AND state != ?2",
-            params![key_id, State::Posted.code()],
-        ).map(|changed| changed != 0)
+        self.connection
+            .execute(
+                "UPDATE native_schedules SET state = ?2 WHERE key_id = ?1 AND state != ?2",
+                params![key_id, State::Posted.code()],
+            )
+            .map(|changed| changed != 0)
     }
 }
 
@@ -332,11 +516,16 @@ mod tests {
     fn durable_records_are_account_and_chat_scoped() {
         let a = Archive::in_memory().unwrap();
         let b = Archive::in_memory().unwrap();
-        a.insert_schedule(&record("k1", "1@lid", State::Publishing)).unwrap();
-        a.insert_schedule(&record("k2", "2@lid", State::Scheduled)).unwrap();
+        a.insert_schedule(&record("k1", "1@lid", State::Publishing))
+            .unwrap();
+        a.insert_schedule(&record("k2", "2@lid", State::Scheduled))
+            .unwrap();
         assert_eq!(a.schedules_for_chat("1@lid").unwrap().len(), 1);
         assert!(b.schedules_for_chat("1@lid").unwrap().is_empty());
-        assert!(a.insert_schedule(&record("k1", "1@lid", State::Publishing)).is_err());
+        assert!(
+            a.insert_schedule(&record("k1", "1@lid", State::Publishing))
+                .is_err()
+        );
         let stored = a.schedule_record("k1").unwrap().unwrap();
         assert_eq!(stored.reveal_key, [9; 32]);
         assert_eq!(stored.envelope, vec![1, 2, 3]);
@@ -346,9 +535,14 @@ mod tests {
 
     fn incoming() -> ReceivedEnvelope {
         ReceivedEnvelope {
-            key_id: "release".into(), chat: "1@lid".into(), sender: "1@lid".into(),
-            message_id: "message".into(), from_me: false, push_name: String::new(),
-            at: Some(200), raw: vec![1, 2, 3],
+            key_id: "release".into(),
+            chat: "1@lid".into(),
+            sender: "1@lid".into(),
+            message_id: "message".into(),
+            from_me: false,
+            push_name: String::new(),
+            at: Some(200),
+            raw: vec![1, 2, 3],
         }
     }
 
@@ -358,21 +552,31 @@ mod tests {
             let a = Archive::in_memory().unwrap();
             let b = Archive::in_memory().unwrap();
             if reverse {
-                a.hold_schedule_reveal("release", Some("1@lid"), Some(200), 100, &[9; 32]).unwrap();
+                a.hold_schedule_reveal("release", Some("1@lid"), Some(200), 100, &[9; 32])
+                    .unwrap();
                 assert!(a.released_schedule("release", 200).unwrap().is_none());
                 a.hold_received_schedule(&incoming()).unwrap();
             } else {
                 a.hold_received_schedule(&incoming()).unwrap();
                 assert!(a.released_schedule("release", 200).unwrap().is_none());
-                a.hold_schedule_reveal("release", Some("1@lid"), Some(200), 100, &[9; 32]).unwrap();
+                a.hold_schedule_reveal("release", Some("1@lid"), Some(200), 100, &[9; 32])
+                    .unwrap();
             }
             assert!(a.released_schedule("release", 199).unwrap().is_none());
             assert!(b.released_schedule("release", 200).unwrap().is_none());
             assert_eq!(a.ready_schedule_keys(200).unwrap(), vec!["release"]);
-            assert_eq!(a.released_schedule("release", 200).unwrap().unwrap().key.as_bytes(), &[9; 32]);
+            assert_eq!(
+                a.released_schedule("release", 200)
+                    .unwrap()
+                    .unwrap()
+                    .key
+                    .as_bytes(),
+                &[9; 32]
+            );
             a.finish_received_schedule("release", 200).unwrap();
             assert!(!a.hold_received_schedule(&incoming()).unwrap());
-            a.hold_schedule_reveal("release", None, None, 201, &[9; 32]).unwrap();
+            a.hold_schedule_reveal("release", None, None, 201, &[9; 32])
+                .unwrap();
             assert!(a.ready_schedule_keys(201).unwrap().is_empty());
         }
     }
@@ -381,14 +585,18 @@ mod tests {
     fn mismatched_chat_and_cancelled_envelopes_are_never_released() {
         let a = Archive::in_memory().unwrap();
         a.hold_received_schedule(&incoming()).unwrap();
-        a.hold_schedule_reveal("release", Some("2@lid"), Some(200), 200, &[9; 32]).unwrap();
+        a.hold_schedule_reveal("release", Some("2@lid"), Some(200), 200, &[9; 32])
+            .unwrap();
         assert!(a.ready_schedule_keys(200).unwrap().is_empty());
-        a.cancel_received_schedule("1@lid", "message", "2@lid", 100).unwrap();
+        a.cancel_received_schedule("1@lid", "message", "2@lid", 100)
+            .unwrap();
         // Another sender cannot cancel the actual pending envelope.
-        a.cancel_received_schedule("1@lid", "message", "1@lid", 100).unwrap();
+        a.cancel_received_schedule("1@lid", "message", "1@lid", 100)
+            .unwrap();
         assert!(!a.hold_received_schedule(&incoming()).unwrap());
         let b = Archive::in_memory().unwrap();
-        b.cancel_received_schedule("1@lid", "message", "1@lid", 100).unwrap();
+        b.cancel_received_schedule("1@lid", "message", "1@lid", 100)
+            .unwrap();
         assert!(!b.hold_received_schedule(&incoming()).unwrap());
         b.clear().unwrap();
         assert!(b.hold_received_schedule(&incoming()).unwrap());
@@ -398,19 +606,167 @@ mod tests {
     fn an_alias_merge_cannot_revive_a_cancelled_envelope() {
         let archive = Archive::in_memory().unwrap();
         archive.hold_received_schedule(&incoming()).unwrap();
-        archive.hold_schedule_reveal("release", None, Some(200), 200, &[9; 32]).unwrap();
-        archive.cancel_received_schedule("15550000000@s.whatsapp.net", "message", "15550000000@s.whatsapp.net", 100).unwrap();
+        archive
+            .hold_schedule_reveal("release", None, Some(200), 200, &[9; 32])
+            .unwrap();
+        archive
+            .cancel_received_schedule(
+                "15550000000@s.whatsapp.net",
+                "message",
+                "15550000000@s.whatsapp.net",
+                100,
+            )
+            .unwrap();
         archive.put_lid("1", "15550000000").unwrap();
         assert!(archive.ready_schedule_keys(200).unwrap().is_empty());
         assert!(archive.released_schedule("release", 200).unwrap().is_none());
     }
 
     #[test]
+    fn phone_snapshot_never_reopens_a_cancelled_schedule() {
+        let archive = Archive::in_memory().unwrap();
+        let mut own = record("phone", "1@lid", State::Scheduled);
+        assert!(archive.import_own_schedule(&own, "me@lid").unwrap());
+        archive
+            .transition_schedule("phone", State::Scheduled, State::Cancelled)
+            .unwrap();
+        own.wire_author = Some("me@lid".into());
+        archive.import_own_schedule(&own, "me@lid").unwrap();
+        assert_eq!(
+            archive
+                .schedule_record("phone")
+                .unwrap()
+                .unwrap()
+                .summary
+                .state,
+            State::Cancelled
+        );
+        archive
+            .cancel_received_schedule("1@lid", "other", "me@lid", 100)
+            .unwrap();
+        let other = record("other", "1@lid", State::Scheduled);
+        assert!(!archive.import_own_schedule(&other, "me@lid").unwrap());
+    }
+
+    #[test]
+    fn early_post_waits_for_phone_import_and_positive_outcome_wins() {
+        let archive = Archive::in_memory().unwrap();
+        archive.remember_schedule_post("early", false, 100).unwrap();
+        archive.remember_schedule_post("early", true, 101).unwrap();
+        archive.remember_schedule_post("early", false, 102).unwrap();
+        assert!(archive.pending_schedule_posts().unwrap().is_empty());
+        let mut own = record("early", "1@lid", State::Scheduled);
+        own.summary.at = 200;
+        archive.import_own_schedule(&own, "me@lid").unwrap();
+        assert_eq!(
+            archive.pending_schedule_posts().unwrap(),
+            vec![("early".to_owned(), true)]
+        );
+        archive
+            .apply_schedule_post(&own, true, "me@lid", 150)
+            .unwrap();
+        assert_eq!(
+            archive
+                .schedule_record("early")
+                .unwrap()
+                .unwrap()
+                .summary
+                .state,
+            State::Posted
+        );
+        assert!(archive.released_schedule("early", 199).unwrap().is_none());
+        assert!(archive.released_schedule("early", 200).unwrap().is_some());
+        assert!(archive.pending_schedule_posts().unwrap().is_empty());
+    }
+
+    #[test]
+    fn invalid_release_key_can_be_replaced_without_reviving_consumed_message() {
+        let archive = Archive::in_memory().unwrap();
+        archive.hold_received_schedule(&incoming()).unwrap();
+        archive
+            .hold_schedule_reveal("release", None, Some(200), 100, &[1; 32])
+            .unwrap();
+        archive.forget_invalid_schedule_key("release").unwrap();
+        assert!(archive.released_schedule("release", 200).unwrap().is_none());
+        archive
+            .hold_schedule_reveal("release", None, Some(200), 101, &[9; 32])
+            .unwrap();
+        assert_eq!(
+            archive
+                .released_schedule("release", 200)
+                .unwrap()
+                .unwrap()
+                .key
+                .as_bytes(),
+            &[9; 32]
+        );
+        archive.finish_received_schedule("release", 200).unwrap();
+        archive
+            .hold_schedule_reveal("release", None, Some(200), 201, &[9; 32])
+            .unwrap();
+        assert!(!archive.hold_received_schedule(&incoming()).unwrap());
+        assert!(archive.released_schedule("release", 201).unwrap().is_none());
+    }
+
+    #[test]
+    fn payload_cleanup_keeps_uncertain_schedules_and_history() {
+        let archive = Archive::in_memory().unwrap();
+        for (key, state) in [
+            ("done", State::Posted),
+            ("cancelled", State::Cancelled),
+            ("unknown", State::Uncertain),
+        ] {
+            let mut item = record(key, "1@lid", state);
+            item.summary.at = 100;
+            archive.insert_schedule(&item).unwrap();
+        }
+        archive.finish_received_schedule("done", 100).unwrap();
+        assert_eq!(archive.prune_schedule_payloads(100).unwrap(), 1);
+        assert!(
+            archive
+                .schedule_record("done")
+                .unwrap()
+                .unwrap()
+                .envelope
+                .is_empty()
+        );
+        assert_eq!(archive.prune_schedule_payloads(100 + 7 * 86400).unwrap(), 1);
+        assert!(
+            archive
+                .schedule_record("cancelled")
+                .unwrap()
+                .unwrap()
+                .envelope
+                .is_empty()
+        );
+        assert!(
+            !archive
+                .schedule_record("unknown")
+                .unwrap()
+                .unwrap()
+                .envelope
+                .is_empty()
+        );
+        assert_eq!(archive.schedules_for_chat("1@lid").unwrap().len(), 3);
+    }
+
+    #[test]
     fn original_group_author_survives_late_ack() {
         let archive = Archive::in_memory().unwrap();
-        archive.insert_schedule(&record("g", "1-2@g.us", State::Publishing)).unwrap();
+        archive
+            .insert_schedule(&record("g", "1-2@g.us", State::Publishing))
+            .unwrap();
         archive.mark_schedule_posted("g").unwrap();
-        assert!(!archive.settle_schedule_with_author("g", State::Publishing, State::Scheduled, Some("42@lid")).unwrap());
+        assert!(
+            !archive
+                .settle_schedule_with_author(
+                    "g",
+                    State::Publishing,
+                    State::Scheduled,
+                    Some("42@lid")
+                )
+                .unwrap()
+        );
         let stored = archive.schedule_record("g").unwrap().unwrap();
         assert_eq!(stored.wire_author.as_deref(), Some("42@lid"));
         assert_eq!(stored.summary.state, State::Posted);
@@ -419,19 +775,31 @@ mod tests {
     #[test]
     fn non_success_posts_never_override_a_confirmed_terminal_state() {
         let archive = Archive::in_memory().unwrap();
-        archive.insert_schedule(&record("p", "1@lid", State::Scheduled)).unwrap();
+        archive
+            .insert_schedule(&record("p", "1@lid", State::Scheduled))
+            .unwrap();
         assert!(archive.mark_schedule_post_uncertain("p").unwrap());
-        assert_eq!(archive.schedule_record("p").unwrap().unwrap().summary.state, State::Uncertain);
+        assert_eq!(
+            archive.schedule_record("p").unwrap().unwrap().summary.state,
+            State::Uncertain
+        );
         assert!(archive.mark_schedule_posted("p").unwrap());
         assert!(!archive.mark_schedule_post_uncertain("p").unwrap());
-        assert_eq!(archive.schedule_record("p").unwrap().unwrap().summary.state, State::Posted);
+        assert_eq!(
+            archive.schedule_record("p").unwrap().unwrap().summary.state,
+            State::Posted
+        );
     }
 
     #[test]
     fn alias_merge_preserves_wire_reference_and_purge_preserves_active_rows() {
         let archive = Archive::in_memory().unwrap();
-        archive.insert_schedule(&record("active", "42@lid", State::Scheduled)).unwrap();
-        archive.insert_schedule(&record("done", "42@lid", State::Posted)).unwrap();
+        archive
+            .insert_schedule(&record("active", "42@lid", State::Scheduled))
+            .unwrap();
+        archive
+            .insert_schedule(&record("done", "42@lid", State::Posted))
+            .unwrap();
         archive.put_lid("42", "15550000000").unwrap();
         let phone = "15550000000@s.whatsapp.net";
         assert!(archive.schedules_for_chat("42@lid").unwrap().is_empty());
@@ -446,14 +814,31 @@ mod tests {
     #[test]
     fn interrupted_attempts_are_uncertain_and_late_acks_cannot_regress_posted() {
         let archive = Archive::in_memory().unwrap();
-        archive.insert_schedule(&record("p", "1@lid", State::Publishing)).unwrap();
-        archive.insert_schedule(&record("c", "1@lid", State::Cancelling)).unwrap();
+        archive
+            .insert_schedule(&record("p", "1@lid", State::Publishing))
+            .unwrap();
+        archive
+            .insert_schedule(&record("c", "1@lid", State::Cancelling))
+            .unwrap();
         archive.recover_schedule_states().unwrap();
-        assert_eq!(archive.schedule_record("p").unwrap().unwrap().summary.state, State::Uncertain);
-        assert_eq!(archive.schedule_record("c").unwrap().unwrap().summary.state, State::CancelUncertain);
+        assert_eq!(
+            archive.schedule_record("p").unwrap().unwrap().summary.state,
+            State::Uncertain
+        );
+        assert_eq!(
+            archive.schedule_record("c").unwrap().unwrap().summary.state,
+            State::CancelUncertain
+        );
         assert!(archive.mark_schedule_posted("c").unwrap());
-        assert!(!archive.transition_schedule("c", State::Cancelling, State::Cancelled).unwrap());
+        assert!(
+            !archive
+                .transition_schedule("c", State::Cancelling, State::Cancelled)
+                .unwrap()
+        );
         assert!(!archive.mark_schedule_posted("c").unwrap());
-        assert_eq!(archive.schedule_record("c").unwrap().unwrap().summary.state, State::Posted);
+        assert_eq!(
+            archive.schedule_record("c").unwrap().unwrap().summary.state,
+            State::Posted
+        );
     }
 }

@@ -28,10 +28,10 @@ mod pins;
 pub use pins::{Pinned, Pinner};
 mod polls;
 mod receipts;
-mod scheduled;
 mod reconcile;
 #[cfg(test)]
 mod reconcile_tests;
+mod scheduled;
 mod stars;
 mod stickers;
 pub use polls::PollVote;
@@ -310,6 +310,7 @@ const UNREAD_MENTIONING: &str = "SELECT id, mentions, timestamp,
 /// Adds columns introduced after the initial schema when missing.
 const MIGRATIONS: &[(&str, &str, &str)] = &[
     ("native_schedules", "wire_author", "TEXT"),
+    ("messages", "bot_edit_raw", "BLOB"),
     ("message_removals", "account", "TEXT NOT NULL DEFAULT ''"),
     (
         "pending_message_removals",
@@ -1615,21 +1616,36 @@ impl Archive {
             "UPDATE native_schedules SET chat = ?2 WHERE chat = ?1",
             params![lid_chat, phone_chat],
         )?;
-        transaction.execute("UPDATE native_schedule_inbox SET chat = ?2 WHERE chat = ?1", params![lid_chat, phone_chat])?;
-        transaction.execute("UPDATE native_schedule_inbox SET sender = ?2 WHERE sender = ?1", params![lid_chat, phone_chat])?;
-        transaction.execute("UPDATE native_schedule_reveals SET chat = ?2 WHERE chat = ?1", params![lid_chat, phone_chat])?;
+        transaction.execute(
+            "UPDATE native_schedule_inbox SET chat = ?2 WHERE chat = ?1",
+            params![lid_chat, phone_chat],
+        )?;
+        transaction.execute(
+            "UPDATE native_schedule_inbox SET sender = ?2 WHERE sender = ?1",
+            params![lid_chat, phone_chat],
+        )?;
+        transaction.execute(
+            "UPDATE native_schedule_reveals SET chat = ?2 WHERE chat = ?1",
+            params![lid_chat, phone_chat],
+        )?;
         transaction.execute(
             "INSERT OR IGNORE INTO native_schedule_unscheduled(chat, message_id, sender)
              SELECT ?2, message_id, sender FROM native_schedule_unscheduled WHERE chat = ?1",
             params![lid_chat, phone_chat],
         )?;
-        transaction.execute("DELETE FROM native_schedule_unscheduled WHERE chat = ?1", params![lid_chat])?;
+        transaction.execute(
+            "DELETE FROM native_schedule_unscheduled WHERE chat = ?1",
+            params![lid_chat],
+        )?;
         transaction.execute(
             "INSERT OR IGNORE INTO native_schedule_unscheduled(chat, message_id, sender)
              SELECT chat, message_id, ?2 FROM native_schedule_unscheduled WHERE sender = ?1",
             params![lid_chat, phone_chat],
         )?;
-        transaction.execute("DELETE FROM native_schedule_unscheduled WHERE sender = ?1", params![lid_chat])?;
+        transaction.execute(
+            "DELETE FROM native_schedule_unscheduled WHERE sender = ?1",
+            params![lid_chat],
+        )?;
         Self::merge_group_recipient(&transaction, &lid_chat, &phone_chat)?;
         let favorite = Self::move_favorite(&transaction, &lid_chat, &phone_chat)?;
         self.connection.execute(
@@ -1929,7 +1945,7 @@ impl Archive {
                 // What was there cannot be read here: it stays as it was.
                 if row.json != there.json || row.edited != there.edited {
                     self.connection.execute(
-                        "UPDATE messages SET content = ?3, edited = ?4 WHERE chat = ?1 AND id = ?2",
+                        "UPDATE messages SET content = ?3, edited = ?4, bot_edit_raw = NULL WHERE chat = ?1 AND id = ?2",
                         params![chat, id, there.json, there.edited],
                     )?;
                 }
@@ -1972,7 +1988,7 @@ impl Archive {
         if let Some(real) = real {
             self.connection.execute(
                 "UPDATE messages SET raw = COALESCE(
-                    (SELECT raw FROM messages WHERE chat = ?3 AND id = ?2), raw)
+                    (SELECT raw FROM messages WHERE chat = ?3 AND id = ?2), raw), bot_edit_raw = NULL
                  WHERE chat = ?1 AND id = ?2",
                 params![chat, id, real.chat],
             )?;
@@ -1983,7 +1999,7 @@ impl Archive {
                 None => {
                     // Real content from a newer build goes in as it is stored.
                     self.connection.execute(
-                        "UPDATE messages SET content = ?3, edited = ?4 WHERE chat = ?1 AND id = ?2",
+                        "UPDATE messages SET content = ?3, edited = ?4, bot_edit_raw = NULL WHERE chat = ?1 AND id = ?2",
                         params![chat, id, real.json, real.edited],
                     )?;
                     return Ok(());
@@ -2065,12 +2081,23 @@ impl Archive {
     /// keeps the reactions already stored. Inserting a message is therefore one
     /// write instead of a read followed by a write.
     pub fn insert_message(&self, message: &Message, raw: Option<&[u8]>) -> Result<()> {
+        self.insert_message_with_bot_edit(message, raw, None)
+    }
+
+    /// The caller may supply an authoritative edited bot body obtained from
+    /// history. Do not replace the ordinary raw payload used for media/keys.
+    pub(crate) fn insert_message_with_bot_edit(
+        &self,
+        message: &Message,
+        raw: Option<&[u8]>,
+        bot_edit_raw: Option<&[u8]>,
+    ) -> Result<()> {
         if self.message_removed(&message.chat, &message.id)? {
             return Ok(());
         }
         self.connection.execute(
-            "INSERT INTO messages (chat, id, sender, sender_name, from_me, timestamp, content, status, quoted, reactions, edited, raw, thumbnail, mentions, forwarded, delivered_at, read_at, history_order)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?19)
+            "INSERT INTO messages (chat, id, sender, sender_name, from_me, timestamp, content, status, quoted, reactions, edited, raw, thumbnail, mentions, forwarded, delivered_at, read_at, history_order, bot_edit_raw)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?19, ?20)
              ON CONFLICT(chat, id) DO UPDATE SET
                 history_order = COALESCE(excluded.history_order, messages.history_order),
                 sender_name = COALESCE(excluded.sender_name, sender_name),
@@ -2087,6 +2114,12 @@ impl Archive {
                 END,
                 edited = excluded.edited,
                 raw = COALESCE(excluded.raw, raw),
+                bot_edit_raw = CASE
+                    WHEN excluded.bot_edit_raw IS NOT NULL THEN excluded.bot_edit_raw
+                    WHEN excluded.raw IS NULL AND excluded.edited = 1 AND messages.edited = 1
+                        AND excluded.content = messages.content THEN messages.bot_edit_raw
+                    ELSE NULL
+                END,
                 thumbnail = COALESCE(excluded.thumbnail, thumbnail),
                 mentions = excluded.mentions,
                 forwarded = excluded.forwarded,
@@ -2116,6 +2149,7 @@ impl Archive {
                 // An explicit failure still writes over a further state.
                 status_rank(Delivery::Failed),
                 message.history_order,
+                bot_edit_raw,
             ],
         )?;
         if matches!(message.content, Content::Image { motion: None, .. }) {
@@ -2484,16 +2518,57 @@ impl Archive {
 
     /// Only unedited Meta AI placeholders whose original protobuf is still
     /// authoritative. Never reclassify revoked or live-edited messages.
-    pub fn bot_reply_placeholders(&self, after_rowid: i64) -> Result<Vec<(i64, String, String, Vec<u8>)>> {
+    pub fn bot_reply_placeholders(
+        &self,
+        after_rowid: i64,
+    ) -> Result<Vec<(i64, String, String, bool, Vec<u8>)>> {
         let mut statement = self.connection.prepare(
-            "SELECT rowid, chat, id, raw FROM messages WHERE rowid > ?1 AND raw IS NOT NULL AND edited = 0
+            "SELECT rowid, chat, id, edited, CASE WHEN edited = 1 THEN bot_edit_raw ELSE raw END
+             FROM messages WHERE rowid > ?1
+             AND ((edited = 0 AND raw IS NOT NULL) OR (edited = 1 AND bot_edit_raw IS NOT NULL))
              AND json_valid(content)
              AND json_extract(content, '$.kind') = 'unsupported'
              AND json_extract(content, '$.what') = 'Meta AI reply'
              ORDER BY rowid LIMIT 16",
         )?;
-        let rows = statement.query_map([after_rowid], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?;
+        let rows = statement.query_map([after_rowid], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })?;
         rows.collect()
+    }
+
+    /// Compare the current placeholder and edit generation before deriving
+    /// text. An old body must never overwrite a later edit or a revoke.
+    pub(crate) fn recover_bot_reply(
+        &self,
+        chat: &str,
+        id: &str,
+        edited: bool,
+        original: &[u8],
+        content: &Content,
+    ) -> Result<bool> {
+        self.connection
+            .execute(
+                "UPDATE messages SET content = ?5, bot_edit_raw = NULL
+             WHERE chat = ?1 AND id = ?2 AND edited = ?3
+               AND (CASE WHEN edited = 1 THEN bot_edit_raw ELSE raw END) = ?4
+               AND json_valid(content) AND json_extract(content, '$.kind') = 'unsupported'
+               AND json_extract(content, '$.what') = 'Meta AI reply'",
+                params![
+                    chat,
+                    id,
+                    edited,
+                    original,
+                    serde_json::to_string(content).unwrap_or_default()
+                ],
+            )
+            .map(|changed| changed != 0)
     }
 
     /// Interactive messages eligible for a derived presentation upgrade.
@@ -2520,7 +2595,7 @@ impl Archive {
         forwarded: bool,
     ) -> Result<()> {
         self.connection.execute(
-            "UPDATE messages SET content = ?3, mentions = ?4, thumbnail = COALESCE(?5, thumbnail), forwarded = ?6
+            "UPDATE messages SET content = ?3, mentions = ?4, thumbnail = COALESCE(?5, thumbnail), forwarded = ?6, bot_edit_raw = NULL
              WHERE chat = ?1 AND id = ?2",
             params![
                 chat,
@@ -2779,7 +2854,12 @@ impl Archive {
         use crate::scheduling::State;
         self.connection.execute(
             "DELETE FROM native_schedules WHERE chat = ?1 AND state IN (?2, ?3, ?4)",
-            params![chat, State::Cancelled.code(), State::Rejected.code(), State::Posted.code()],
+            params![
+                chat,
+                State::Cancelled.code(),
+                State::Rejected.code(),
+                State::Posted.code()
+            ],
         )?;
         Ok(())
     }
@@ -3313,7 +3393,7 @@ impl Archive {
     pub fn forget_revoked(&self, chat: &str, id: &str) -> Result<bool> {
         let batch = Batch::begin(&self.connection)?;
         let changed = batch.execute(
-            "UPDATE messages SET raw = NULL, thumbnail = NULL
+            "UPDATE messages SET raw = NULL, thumbnail = NULL, bot_edit_raw = NULL
              WHERE chat = ?1 AND id = ?2 AND json_valid(content)
                AND json_extract(content, '$.kind') = 'revoked'",
             params![chat, id],
@@ -3331,7 +3411,7 @@ impl Archive {
 
     fn write_content(&self, chat: &str, id: &str, content: &Content, edited: bool) -> Result<bool> {
         let changed = self.connection.execute(
-            "UPDATE messages SET content = ?3, edited = ?4 WHERE chat = ?1 AND id = ?2",
+            "UPDATE messages SET content = ?3, edited = ?4, bot_edit_raw = NULL WHERE chat = ?1 AND id = ?2",
             params![
                 chat,
                 id,
@@ -3350,13 +3430,26 @@ impl Archive {
         content: &Content,
         mentions: &[crate::model::MentionRef],
     ) -> Result<bool> {
+        self.set_edited_content_with_bot_raw(chat, id, content, mentions, None)
+    }
+
+    pub(crate) fn set_edited_content_with_bot_raw(
+        &self,
+        chat: &str,
+        id: &str,
+        content: &Content,
+        mentions: &[crate::model::MentionRef],
+        bot_edit_raw: Option<&[u8]>,
+    ) -> Result<bool> {
         let changed = self.connection.execute(
-            "UPDATE messages SET content = ?3, mentions = ?4, edited = 1 WHERE chat = ?1 AND id = ?2",
+            "UPDATE messages SET content = ?3, mentions = ?4, edited = 1, bot_edit_raw = ?5
+             WHERE chat = ?1 AND id = ?2",
             params![
                 chat,
                 id,
                 serde_json::to_string(content).unwrap_or_default(),
                 serde_json::to_string(mentions).unwrap_or_default(),
+                bot_edit_raw
             ],
         )?;
         Ok(changed > 0)
@@ -3688,7 +3781,7 @@ impl Archive {
     /// Clears all archived data during unlinking.
     pub fn clear(&self) -> Result<()> {
         self.connection.execute_batch(
-            "DELETE FROM poll_history; DELETE FROM poll_votes; DELETE FROM polls; DELETE FROM group_receipts; DELETE FROM edit_ids; DELETE FROM messages; DELETE FROM stars; DELETE FROM motion_clips; DELETE FROM statuses; DELETE FROM community_subgroups; DELETE FROM communities; DELETE FROM chats; DELETE FROM chat_removals; DELETE FROM message_removals; DELETE FROM pending_message_removals; DELETE FROM contacts; DELETE FROM meta; DELETE FROM lids; DELETE FROM drafts; DELETE FROM local_chat_labels; DELETE FROM local_labels; DELETE FROM removed_recent_stickers; DELETE FROM favorite_stickers; DELETE FROM favorites; DELETE FROM favorite_changes; DELETE FROM native_schedules; DELETE FROM native_schedule_inbox; DELETE FROM native_schedule_reveals; DELETE FROM native_schedule_unscheduled;",
+            "DELETE FROM poll_history; DELETE FROM poll_votes; DELETE FROM polls; DELETE FROM group_receipts; DELETE FROM edit_ids; DELETE FROM messages; DELETE FROM stars; DELETE FROM motion_clips; DELETE FROM statuses; DELETE FROM community_subgroups; DELETE FROM communities; DELETE FROM chats; DELETE FROM chat_removals; DELETE FROM message_removals; DELETE FROM pending_message_removals; DELETE FROM contacts; DELETE FROM meta; DELETE FROM lids; DELETE FROM drafts; DELETE FROM local_chat_labels; DELETE FROM local_labels; DELETE FROM removed_recent_stickers; DELETE FROM favorite_stickers; DELETE FROM favorites; DELETE FROM favorite_changes; DELETE FROM native_schedules; DELETE FROM native_schedule_inbox; DELETE FROM native_schedule_reveals; DELETE FROM native_schedule_unscheduled; DELETE FROM native_schedule_posts;",
         )
     }
 }
