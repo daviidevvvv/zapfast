@@ -26717,10 +26717,16 @@ mod tests {
                 assert_eq!(app.dialog, Some(crate::model::Dialog::SendLocation(chat)));
             } else if row == 4 {
                 assert_eq!(picked, None);
-                assert_eq!(app.dialog, Some(crate::model::Dialog::ScheduleMessage(chat)));
+                assert_eq!(
+                    app.dialog,
+                    Some(crate::model::Dialog::ScheduleMessage(chat))
+                );
             } else if row == 5 {
                 assert_eq!(picked, None);
-                assert_eq!(app.dialog, Some(crate::model::Dialog::ScheduledMessages(chat)));
+                assert_eq!(
+                    app.dialog,
+                    Some(crate::model::Dialog::ScheduledMessages(chat))
+                );
             } else {
                 assert_eq!(picked, None);
                 assert_eq!(app.dialog, Some(crate::model::Dialog::CreatePoll(chat)));

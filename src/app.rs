@@ -4434,7 +4434,8 @@ impl App {
     fn apply_backend_event(&mut self, event: Event, live: bool) {
         match event {
             Event::ScheduledList { chat, result } => {
-                if live && !self.events_hidden
+                if live
+                    && !self.events_hidden
                     && self.dialog == Some(Dialog::ScheduledMessages(chat))
                 {
                     match result {
@@ -4446,20 +4447,36 @@ impl App {
                     }
                 }
             }
-            Event::ScheduleFinished { request, chat, result } => {
+            Event::ScheduleFinished {
+                request,
+                chat,
+                result,
+            } => {
                 use crate::scheduling::State;
-                if !self.schedule_pending.as_ref().is_some_and(|pending|
-                    pending.request == request && pending.chat == chat)
+                if !self
+                    .schedule_pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.request == request && pending.chat == chat)
                 {
                     return;
                 }
-                let pending = self.schedule_pending.take().expect("matching schedule request");
-                let published = matches!(&result, Ok(State::Scheduled | State::Uncertain | State::Posted));
+                let pending = self
+                    .schedule_pending
+                    .take()
+                    .expect("matching schedule request");
+                let published = matches!(
+                    &result,
+                    Ok(State::Scheduled | State::Uncertain | State::Posted)
+                );
                 if published && let Some(original) = pending.clear_text.as_ref() {
-                    let same_visible = live && !self.events_hidden
+                    let same_visible = live
+                        && !self.events_hidden
                         && self.open_chat.as_deref() == Some(chat.as_str());
-                    if same_visible && self.composer == *original
-                        && self.editing.is_none() && self.reply_to.is_none() && self.pending.is_empty()
+                    if same_visible
+                        && self.composer == *original
+                        && self.editing.is_none()
+                        && self.reply_to.is_none()
+                        && self.pending.is_empty()
                     {
                         self.composer.clear();
                         self.composer_mentions.clear();
@@ -4479,7 +4496,8 @@ impl App {
                 if live && !self.events_hidden {
                     match result {
                         Ok(state) => {
-                            if published && pending.clear_text.is_some()
+                            if published
+                                && pending.clear_text.is_some()
                                 && self.dialog == Some(Dialog::ScheduleMessage(chat.clone()))
                             {
                                 self.schedule_form = Default::default();
@@ -4487,8 +4505,12 @@ impl App {
                                 self.schedule_list_error = None;
                                 self.schedule_cancel_confirm = None;
                                 self.dialog = Some(Dialog::ScheduledMessages(chat.clone()));
-                                if !self.backend.try_send_schedule(Command::LoadSchedules { chat }) {
-                                    self.schedule_list_error = Some("WhatsApp worker unavailable.".into());
+                                if !self
+                                    .backend
+                                    .try_send_schedule(Command::LoadSchedules { chat })
+                                {
+                                    self.schedule_list_error =
+                                        Some("WhatsApp worker unavailable.".into());
                                 }
                             }
                             if matches!(state, State::Uncertain | State::CancelUncertain) {
@@ -8845,11 +8867,14 @@ impl App {
                 if account != self.account().id
                     || self.dialog != Some(Dialog::ScheduleMessage(chat.clone()))
                     || self.open_chat.as_deref() != Some(chat.as_str())
-                    || self.schedule_pending.is_some() || !self.is_connected()
+                    || self.schedule_pending.is_some()
+                    || !self.is_connected()
                     || !crate::scheduling::supported_chat(&chat)
                     || self.blocklist.contains(&chat)
                     || !self.chat(&chat).is_some_and(Chat::can_send)
-                    || self.editing.is_some() || self.reply_to.is_some() || !self.pending.is_empty()
+                    || self.editing.is_some()
+                    || self.reply_to.is_some()
+                    || !self.pending.is_empty()
                 {
                     return;
                 }
@@ -8862,18 +8887,30 @@ impl App {
                 let request = self.schedule_request;
                 let original = self.schedule_form.original.clone();
                 self.schedule_pending = Some(crate::scheduling::Pending {
-                    request, chat: chat.clone(), clear_text: Some(original),
+                    request,
+                    chat: chat.clone(),
+                    clear_text: Some(original),
                 });
-                if !self.backend.try_send_schedule(Command::ScheduleText { request, chat, text, at }) {
+                if !self.backend.try_send_schedule(Command::ScheduleText {
+                    request,
+                    chat,
+                    text,
+                    at,
+                }) {
                     self.schedule_pending = None;
                     self.toast_error("WhatsApp worker unavailable; the message was not scheduled.");
                 }
             }
-            Action::CancelSchedule { account, chat, key_id } => {
+            Action::CancelSchedule {
+                account,
+                chat,
+                key_id,
+            } => {
                 if account != self.account().id
                     || self.dialog != Some(Dialog::ScheduledMessages(chat.clone()))
                     || self.open_chat.as_deref() != Some(chat.as_str())
-                    || self.schedule_pending.is_some() || !self.is_connected()
+                    || self.schedule_pending.is_some()
+                    || !self.is_connected()
                     || self.schedule_cancel_confirm.as_deref() != Some(key_id.as_str())
                 {
                     return;
@@ -8881,10 +8918,16 @@ impl App {
                 self.schedule_request = self.schedule_request.wrapping_add(1);
                 let request = self.schedule_request;
                 self.schedule_pending = Some(crate::scheduling::Pending {
-                    request, chat: chat.clone(), clear_text: None,
+                    request,
+                    chat: chat.clone(),
+                    clear_text: None,
                 });
                 self.schedule_cancel_confirm = None;
-                if !self.backend.try_send_schedule(Command::CancelSchedule { request, chat, key_id }) {
+                if !self.backend.try_send_schedule(Command::CancelSchedule {
+                    request,
+                    chat,
+                    key_id,
+                }) {
                     self.schedule_pending = None;
                     self.toast_error("WhatsApp worker unavailable; cancellation was not sent.");
                 }
@@ -8894,7 +8937,10 @@ impl App {
                     && self.open_chat.as_deref() == Some(chat.as_str())
                 {
                     self.schedule_list_error = None;
-                    if !self.backend.try_send_schedule(Command::LoadSchedules { chat }) {
+                    if !self
+                        .backend
+                        .try_send_schedule(Command::LoadSchedules { chat })
+                    {
                         self.schedule_list_error = Some("WhatsApp worker unavailable.".into());
                     }
                 }
@@ -8911,9 +8957,9 @@ impl App {
                 text,
                 quoting,
             } => {
-                if self.schedule_pending.as_ref().is_some_and(|pending|
-                    pending.chat == chat && pending.clear_text.as_ref() == Some(&text))
-                {
+                if self.schedule_pending.as_ref().is_some_and(|pending| {
+                    pending.chat == chat && pending.clear_text.as_ref() == Some(&text)
+                }) {
                     self.composer = text;
                     self.focus_composer = true;
                     self.toast_error("The schedule is still being confirmed");
@@ -10476,8 +10522,10 @@ impl App {
                         return;
                     }
                     if matches!(&dialog, Dialog::ScheduleMessage(_)) {
-                        if self.editing.is_some() || self.reply_to.is_some()
-                            || !self.pending.is_empty() || !self.composer_mentions.is_empty()
+                        if self.editing.is_some()
+                            || self.reply_to.is_some()
+                            || !self.pending.is_empty()
+                            || !self.composer_mentions.is_empty()
                             || !self.chat(chat).is_some_and(Chat::can_send)
                             || self.blocklist.contains(chat)
                         {
@@ -10492,7 +10540,10 @@ impl App {
                         self.schedule_rows = None;
                         self.schedule_list_error = None;
                         self.schedule_cancel_confirm = None;
-                        if !self.backend.try_send_schedule(Command::LoadSchedules { chat: chat.clone() }) {
+                        if !self
+                            .backend
+                            .try_send_schedule(Command::LoadSchedules { chat: chat.clone() })
+                        {
                             self.schedule_list_error = Some("WhatsApp worker unavailable.".into());
                         }
                     }
@@ -10553,7 +10604,10 @@ impl App {
                 self.dialog = Some(dialog);
             }
             Action::CloseDialog => {
-                if matches!(self.dialog, Some(Dialog::ScheduleMessage(_) | Dialog::ScheduledMessages(_))) {
+                if matches!(
+                    self.dialog,
+                    Some(Dialog::ScheduleMessage(_) | Dialog::ScheduledMessages(_))
+                ) {
                     // Closing a dialog is not cancellation of the native operation.
                     // Keep the request token until the matching worker result arrives.
                     self.schedule_form = Default::default();
@@ -21709,30 +21763,50 @@ mod tests {
     #[test]
     fn schedule_confirmation_is_request_scoped_and_preserves_a_new_draft() {
         let directory = tempfile::tempdir().unwrap();
-        let (mut app, _events) = App::headless(AppDirs::under(directory.path()), Settings::default());
+        let (mut app, _events) =
+            App::headless(AppDirs::under(directory.path()), Settings::default());
         let chat = "fixture@lid".to_owned();
         app.open_chat = Some(chat.clone());
         app.composer = "Original".into();
         app.schedule_pending = Some(crate::scheduling::Pending {
-            request: 2, chat: chat.clone(), clear_text: Some("Original".into()),
+            request: 2,
+            chat: chat.clone(),
+            clear_text: Some("Original".into()),
         });
-        app.apply_backend_event(Event::ScheduleFinished {
-            request: 1, chat: chat.clone(), result: Ok(crate::scheduling::State::Scheduled),
-        }, true);
+        app.apply_backend_event(
+            Event::ScheduleFinished {
+                request: 1,
+                chat: chat.clone(),
+                result: Ok(crate::scheduling::State::Scheduled),
+            },
+            true,
+        );
         assert!(app.schedule_pending.is_some());
         assert_eq!(app.composer, "Original");
         app.composer = "New draft".into();
-        app.apply_backend_event(Event::ScheduleFinished {
-            request: 2, chat: chat.clone(), result: Ok(crate::scheduling::State::Scheduled),
-        }, true);
+        app.apply_backend_event(
+            Event::ScheduleFinished {
+                request: 2,
+                chat: chat.clone(),
+                result: Ok(crate::scheduling::State::Scheduled),
+            },
+            true,
+        );
         assert!(app.schedule_pending.is_none());
         assert_eq!(app.composer, "New draft");
         app.schedule_pending = Some(crate::scheduling::Pending {
-            request: 3, chat: chat.clone(), clear_text: Some("New draft".into()),
+            request: 3,
+            chat: chat.clone(),
+            clear_text: Some("New draft".into()),
         });
-        app.apply_backend_event(Event::ScheduleFinished {
-            request: 3, chat, result: Err("Rejected".into()),
-        }, true);
+        app.apply_backend_event(
+            Event::ScheduleFinished {
+                request: 3,
+                chat,
+                result: Err("Rejected".into()),
+            },
+            true,
+        );
         assert!(app.schedule_pending.is_none());
         assert_eq!(app.composer, "New draft");
     }

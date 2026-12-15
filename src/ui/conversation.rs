@@ -2524,16 +2524,32 @@ fn composer_tools_menu(app: &mut App, chat: &Chat, plus: &egui::Response) {
                 }
                 if crate::scheduling::supported_chat(&chat.id) {
                     let italian = app.locale == crate::i18n::Locale::Italian;
-                    let schedule = if italian { "Programma messaggio" } else { "Schedule message" };
-                    let manage = if italian { "Invii programmati" } else { "Scheduled messages" };
-                    let can_schedule = app.editing.is_none() && app.reply_to.is_none()
-                        && app.pending.is_empty() && app.composer_mentions().is_empty()
+                    let schedule = if italian {
+                        "Programma messaggio"
+                    } else {
+                        "Schedule message"
+                    };
+                    let manage = if italian {
+                        "Invii programmati"
+                    } else {
+                        "Scheduled messages"
+                    };
+                    let can_schedule = app.editing.is_none()
+                        && app.reply_to.is_none()
+                        && app.pending.is_empty()
+                        && app.composer_mentions().is_empty()
                         && app.schedule_pending.is_none();
-                    if can_schedule && widgets::menu_item(ui, &app.palette, Some(Icon::Clock), schedule) {
-                        app.actions.push(Action::ShowDialog(Dialog::ScheduleMessage(chat.id.clone())));
+                    if can_schedule
+                        && widgets::menu_item(ui, &app.palette, Some(Icon::Clock), schedule)
+                    {
+                        app.actions
+                            .push(Action::ShowDialog(Dialog::ScheduleMessage(chat.id.clone())));
                     }
                     if widgets::menu_item(ui, &app.palette, Some(Icon::Calendar), manage) {
-                        app.actions.push(Action::ShowDialog(Dialog::ScheduledMessages(chat.id.clone())));
+                        app.actions
+                            .push(Action::ShowDialog(Dialog::ScheduledMessages(
+                                chat.id.clone(),
+                            )));
                     }
                 }
                 let create_poll = crate::i18n::gettext(app.locale, "Create poll");

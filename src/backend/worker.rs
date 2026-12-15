@@ -3394,7 +3394,14 @@ impl Worker {
             if rows.is_empty() {
                 break;
             }
-            for (rowid, chat, id, edited, raw) in rows {
+            for crate::archive::BotReplyPlaceholder {
+                rowid,
+                chat,
+                id,
+                edited,
+                raw,
+            } in rows
+            {
                 // Advance even when decoding fails: a permanent unknown
                 // message must not prevent recovery of subsequent pages.
                 after_rowid = rowid;
@@ -8372,8 +8379,7 @@ impl Worker {
                         request,
                         &chat,
                         &key_id,
-                        from,
-                        to,
+                        (from, to),
                         error,
                         wire_author.as_deref(),
                     );
@@ -17160,7 +17166,7 @@ mod tests {
         worker.archive.ensure_chat(chat, "Fixture").unwrap();
         let mut rich = wa::AIRichResponseMessage::default();
         let mut unified = wa::AIRichResponseUnifiedResponse::default();
-        unified.data = Some(br#"{"sections":[{"view_model":{"primitive":{"__typename":"FOATextPrimitive","text":"Recovered answer"}}}]}"#.to_vec().into());
+        unified.data = Some(br#"{"sections":[{"view_model":{"primitive":{"__typename":"FOATextPrimitive","text":"Recovered answer"}}}]}"#.to_vec());
         rich.unified_response = MessageField::some(unified);
         let mut raw = wa::Message::default();
         raw.rich_response_message = MessageField::some(rich);

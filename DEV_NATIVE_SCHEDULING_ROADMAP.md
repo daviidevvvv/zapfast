@@ -5,7 +5,7 @@ by this development branch. Owner has authorized manual, one-off native WhatsApp
 scheduling in this fork; no local scheduled sending, bulk messages, automated
 replies or external API. Do not copy upstream dependency implementations.
 
-## Current development work (uncompiled)
+## Development work
 
 - Muse: extract known textual primitives from unifiedResponse; retain legacy
   response support, reject unknown/HTML/action payloads, and selectively recover
@@ -133,3 +133,13 @@ References:
 - Muse migration v3 retains only authoritative unreadable edited bot bodies separately from the original message payload; conditional reclassification preserves edited/revoked state and refuses stale bytes. Existing older edits whose latest body was never stored require history resync.
 - Added Rust regression fixtures using actual SDK-sealed test messages, archive persistence, out-of-order post/cancellation, payload retention and edited bot recovery.
 - Local verification: all five SQLite smoke-test groups passed using exact SQL extracted from source against synthetic in-memory tables; rustfmt completed and git diff --check passed. Windows cargo check --locked --tests passed with pinned Rust 1.98.0 (cold check 15m 44s; final source commit recheck 4.63s). No real account data accessed, no live messages sent. The default all-targets Rust test suite and debug build subsequently passed (2938 tests passed, zero failed, 23 ignored). Live multi-device behavior and the remaining all-features and static checks still require confirmation.
+
+## Production hardening review (15 Dec 2026)
+
+- Refactored the authoritative Muse backfill row and grouped schedule settlement transition parameters; removed redundant conversions. Formatting and strict Clippy (default and all features) pass on Windows.
+- Network publication and cancellation require a committed recovery record. Only those writes temporarily use SQLite FULL synchronization; nested uncommitted batches are refused. Crash/reopen regression tests preserve uncertain outcomes without resending.
+- Terminal schedule history deletion keeps opaque consumed IDs and discards associated pending envelopes/notes; historical snapshots cannot revive deleted terminal schedules. Indexed pending release/post queries. New encrypted-archive migration regression reopens old schema twice and preserves existing message rows.
+- Corrected VFR H.264 animation playback: a single normal-rate MP4 edit's presentation duration supersedes padded media-header duration. The existing FFmpeg regression passes unchanged on FFmpeg 8.1.1.
+- Windows default all-targets suite: 2941 passed, 0 failed, 23 ignored. The 17 focused scheduling tests passed. Repository policy checks passed (13 policy tests). The full all-features test execution is a separate gate.
+- OSV batch query on the public Cargo.lock: 834 registry package versions and 7 Git pins, 16 advisory matches. Seven informational unmaintained notices, eight heapless 0.7.17 issues, one rustix 1.1.4 issue. No direct Git-pin matches; this does not establish that the Git dependencies are safe. heapless is present on Windows through phonenumber -> postcard default features, whose phone metadata use is ordinary serialization/deserialization; reachable vulnerable collection operations have not been established. Current stable phonenumber and postcard do not provide a compatible heapless upgrade. rustix 1.1.6 is available; runtime Windows normal/build dependency tree does not contain rustix 1.1.4. Review the narrow compatible update for supported non-Windows platforms and retest. Dependabot alerts are disabled; no repository settings were changed.
+- Local parallel-install dev-profile modifications remain outside the product commit. No real chat data inspected, messages sent, stable executable changed, main merged, or release published. Validate live protocol behavior, exact production build, updater/rollback, cross-platform coverage, and residual dependency risk before promotion.

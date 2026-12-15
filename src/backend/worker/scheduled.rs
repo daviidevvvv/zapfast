@@ -598,7 +598,7 @@ impl Worker {
             return;
         }
         record.summary.chat = canonical;
-        if let Err(error) = self.archive.insert_schedule(&record) {
+        if let Err(error) = self.archive.persist_schedule_before_publish(&record) {
             log::warn!("could not persist native schedule: {error}");
             let _ = proceed.send(false);
             self.schedule_finished(
@@ -671,8 +671,7 @@ impl Worker {
         }
         let previous = record.summary.state;
         if !matches!(
-            self.archive
-                .transition_schedule(&key_id, previous, State::Cancelling),
+            self.archive.begin_schedule_cancel(&key_id, previous),
             Ok(true)
         ) {
             self.schedule_finished(
@@ -719,11 +718,11 @@ impl Worker {
         request: u64,
         chat: &str,
         key_id: &str,
-        from: State,
-        to: State,
+        transition: (State, State),
         error: Option<String>,
         wire_author: Option<&str>,
     ) {
+        let (from, to) = transition;
         // Retry only the local compare-and-set, never the network operation.
         let write = self
             .archive
@@ -832,7 +831,7 @@ mod tests {
             let metadata = info.scheduled_message_metadata.get_or_insert_default();
             metadata.reveal_key_id = Some(key_id.into());
             metadata.scheduled_time = Some(at as u64);
-            metadata.reveal_key = Some(sealed.reveal_key.as_bytes().to_vec().into());
+            metadata.reveal_key = Some(sealed.reveal_key.as_bytes().to_vec());
         }
         info.message_timestamp = Some(crate::util::now().max(0) as u64);
         info.message = MessageField::some(sealed.message);

@@ -307,6 +307,15 @@ const UNREAD_MENTIONING: &str = "SELECT id, mentions, timestamp,
        AND id NOT LIKE 'zapfast-timer-%' AND timestamp >= ?2
      ORDER BY timestamp, 4, rowid";
 
+/// A stored bot placeholder whose raw body is still authoritative.
+pub(crate) struct BotReplyPlaceholder {
+    pub rowid: i64,
+    pub chat: String,
+    pub id: String,
+    pub edited: bool,
+    pub raw: Vec<u8>,
+}
+
 /// Adds columns introduced after the initial schema when missing.
 const MIGRATIONS: &[(&str, &str, &str)] = &[
     ("native_schedules", "wire_author", "TEXT"),
@@ -2516,12 +2525,12 @@ impl Archive {
         rows.collect()
     }
 
-    /// Only unedited Meta AI placeholders whose original protobuf is still
-    /// authoritative. Never reclassify revoked or live-edited messages.
-    pub fn bot_reply_placeholders(
+    /// Only placeholders with an authoritative original or latest edit.
+    /// Never reclassify revoked messages or use the stale pre-edit body.
+    pub(crate) fn bot_reply_placeholders(
         &self,
         after_rowid: i64,
-    ) -> Result<Vec<(i64, String, String, bool, Vec<u8>)>> {
+    ) -> Result<Vec<BotReplyPlaceholder>> {
         let mut statement = self.connection.prepare(
             "SELECT rowid, chat, id, edited, CASE WHEN edited = 1 THEN bot_edit_raw ELSE raw END
              FROM messages WHERE rowid > ?1
@@ -2532,13 +2541,13 @@ impl Archive {
              ORDER BY rowid LIMIT 16",
         )?;
         let rows = statement.query_map([after_rowid], |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-            ))
+            Ok(BotReplyPlaceholder {
+                rowid: row.get(0)?,
+                chat: row.get(1)?,
+                id: row.get(2)?,
+                edited: row.get(3)?,
+                raw: row.get(4)?,
+            })
         })?;
         rows.collect()
     }
@@ -2849,18 +2858,9 @@ impl Archive {
         }
         self.connection
             .execute("DELETE FROM poll_votes WHERE chat = ?1", params![chat])?;
-        // A local history purge must not lose control of an active server
-        // schedule. Only remove terminal history, not uncertain/active rows.
-        use crate::scheduling::State;
-        self.connection.execute(
-            "DELETE FROM native_schedules WHERE chat = ?1 AND state IN (?2, ?3, ?4)",
-            params![
-                chat,
-                State::Cancelled.code(),
-                State::Rejected.code(),
-                State::Posted.code()
-            ],
-        )?;
+        // Preserve active schedules and retain opaque replay barriers for
+        // terminal schedules whose local history the reader removed.
+        self.purge_terminal_schedules(chat, crate::util::now())?;
         Ok(())
     }
 

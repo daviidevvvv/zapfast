@@ -626,13 +626,13 @@ fn decode_mp4_from<R: std::io::Read + std::io::Seek>(
             track.track_id(),
             u64::from(track.timescale().max(1)),
             edit_shift(track) as i64,
-            track.duration(),
+            edited_duration_ticks(track, mp4.timescale())
+                .or_else(|| i64::try_from(track.trak.mdia.mdhd.duration).ok())?,
             track.sequence_parameter_set().ok()?.to_vec(),
             track.picture_parameter_set().ok()?.to_vec(),
             track.sample_count(),
         )
     };
-    let end = (end.as_nanos() * u128::from(timescale) / 1_000_000_000) as i64;
     // Flushing after every packet, the default, breaks streams with
     // B-frames: the decoder then gives up at the first one. Reordered frames
     // come out on their own and the rest with `flush_remaining`.
@@ -836,6 +836,33 @@ fn frame_of(yuv: &openh264::decoder::DecodedYUV<'_>) -> Option<ColorImage> {
         )
     };
     Some(to_color_image(&scaled))
+}
+
+/// The duration of one normal-rate playable edit, expressed in track
+/// ticks. The media header can include decode padding for B-frames that
+/// the edit list explicitly excludes from presentation. An empty edit is
+/// a leading delay, not playable media. For complex edit lists keep the
+/// existing media-duration fallback rather than joining unrelated segments.
+fn edited_duration_ticks(track: &mp4::Mp4Track, movie_timescale: u32) -> Option<i64> {
+    if movie_timescale == 0 || track.timescale() == 0 {
+        return None;
+    }
+    let edit_list = track.trak.edts.as_ref()?.elst.as_ref()?;
+    let mut playable = edit_list
+        .entries
+        .iter()
+        .filter(|entry| entry.media_time != u64::from(u32::MAX) && entry.media_time != u64::MAX);
+    let entry = playable.next()?;
+    if playable.next().is_some()
+        || entry.media_rate != 1
+        || entry.media_rate_fraction != 0
+        || entry.segment_duration == 0
+    {
+        return None;
+    }
+    let ticks = u128::from(entry.segment_duration) * u128::from(track.timescale())
+        / u128::from(movie_timescale);
+    i64::try_from(ticks).ok().filter(|ticks| *ticks > 0)
 }
 
 /// Media time an MP4's edit list starts showing from, in track time units.

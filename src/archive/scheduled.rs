@@ -41,11 +41,15 @@ pub(super) const SCHEMA: &str = "
         received_at INTEGER NOT NULL,
         reveal_key BLOB CHECK(reveal_key IS NULL OR length(reveal_key) = 32)
     );
+    CREATE INDEX IF NOT EXISTS native_schedule_reveals_pending
+        ON native_schedule_reveals(received_at, key_id) WHERE reveal_key IS NOT NULL;
     CREATE TABLE IF NOT EXISTS native_schedule_posts (
         key_id TEXT PRIMARY KEY NOT NULL,
         success INTEGER NOT NULL,
         received_at INTEGER NOT NULL
     );
+    CREATE INDEX IF NOT EXISTS native_schedule_posts_received
+        ON native_schedule_posts(received_at, key_id);
     CREATE TABLE IF NOT EXISTS native_schedule_unscheduled (
         chat TEXT NOT NULL,
         message_id TEXT NOT NULL,
@@ -282,7 +286,9 @@ impl Archive {
         now: i64,
     ) -> Result<()> {
         self.connection.execute(
-            "INSERT INTO native_schedule_posts(key_id, success, received_at) VALUES (?1, ?2, ?3)
+            "INSERT INTO native_schedule_posts(key_id, success, received_at)
+             SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM native_schedules WHERE key_id = ?1)
+                OR NOT EXISTS (SELECT 1 FROM native_schedule_reveals WHERE key_id = ?1 AND reveal_key IS NULL)
              ON CONFLICT(key_id) DO UPDATE SET success = MAX(success, excluded.success)",
             params![key_id, success, now],
         )?;
@@ -349,6 +355,59 @@ impl Archive {
         )?;
         batch.commit()?;
         Ok(())
+    }
+
+    /// Removing terminal history must not permit an old phone snapshot to
+    /// recreate it. Keep only the opaque reveal ID, not text or crypto data.
+    pub(crate) fn purge_terminal_schedules(&self, chat: &str, now: i64) -> Result<()> {
+        let batch = super::Batch::begin(&self.connection)?;
+        let cancelled = State::Cancelled.code();
+        let rejected = State::Rejected.code();
+        let posted = State::Posted.code();
+        self.connection.execute(
+            "INSERT INTO native_schedule_reveals(key_id, received_at)
+             SELECT key_id, ?5 FROM native_schedules WHERE chat = ?1 AND state IN (?2, ?3, ?4)
+             ON CONFLICT(key_id) DO UPDATE SET reveal_key = NULL, chat = NULL, scheduled_at = NULL",
+            params![chat, cancelled, rejected, posted, now],
+        )?;
+        for table in ["native_schedule_inbox", "native_schedule_posts"] {
+            self.connection.execute(
+                &format!("DELETE FROM {table} WHERE key_id IN
+                    (SELECT key_id FROM native_schedules WHERE chat = ?1 AND state IN (?2, ?3, ?4))"),
+                params![chat, cancelled, rejected, posted],
+            )?;
+        }
+        self.connection.execute(
+            "DELETE FROM native_schedules WHERE chat = ?1 AND state IN (?2, ?3, ?4)",
+            params![chat, cancelled, rejected, posted],
+        )?;
+        batch.commit()
+    }
+
+    /// The network operation may start only after an independently committed
+    /// recovery record. FULL sync also covers an OS crash or power loss;
+    /// restore the normal archive setting for all other writes.
+    fn durable_schedule_write<T>(&self, write: impl FnOnce() -> Result<T>) -> Result<T> {
+        if !self.connection.is_autocommit() {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let previous: i64 = self
+            .connection
+            .pragma_query_value(None, "synchronous", |row| row.get(0))?;
+        self.connection.pragma_update(None, "synchronous", 2_i64)?;
+        let result = write();
+        if let Err(error) = self.connection.pragma_update(None, "synchronous", previous) {
+            log::warn!("could not restore archive synchronization setting: {error}");
+        }
+        result
+    }
+
+    pub(crate) fn persist_schedule_before_publish(&self, record: &Record) -> Result<()> {
+        self.durable_schedule_write(|| self.insert_schedule(record))
+    }
+
+    pub(crate) fn begin_schedule_cancel(&self, key_id: &str, from: State) -> Result<bool> {
+        self.durable_schedule_write(|| self.transition_schedule(key_id, from, State::Cancelling))
     }
 
     /// Insert before the first network write. A collision is not a retry.
@@ -809,6 +868,148 @@ mod tests {
         archive.delete_chat(phone).unwrap();
         assert!(archive.schedule_record("done").unwrap().is_none());
         assert!(archive.schedule_record("active").unwrap().is_some());
+    }
+
+    #[test]
+    fn purged_terminal_schedule_cannot_be_restored_by_replay() {
+        let archive = Archive::in_memory().unwrap();
+        let chat = "1@lid";
+        let done = record("release", chat, State::Cancelled);
+        archive.insert_schedule(&done).unwrap();
+        archive.hold_received_schedule(&incoming()).unwrap();
+        archive
+            .hold_schedule_reveal("release", Some(chat), Some(200), 100, &[9; 32])
+            .unwrap();
+        archive
+            .remember_schedule_post("release", true, 100)
+            .unwrap();
+        archive
+            .insert_schedule(&record("active", chat, State::Scheduled))
+            .unwrap();
+        archive.delete_chat(chat).unwrap();
+        assert!(archive.schedule_record("release").unwrap().is_none());
+        assert!(archive.schedule_record("active").unwrap().is_some());
+        assert!(!archive.import_own_schedule(&done, "me@lid").unwrap());
+        assert!(!archive.hold_received_schedule(&incoming()).unwrap());
+        archive
+            .hold_schedule_reveal("release", Some(chat), Some(200), 201, &[9; 32])
+            .unwrap();
+        archive
+            .remember_schedule_post("release", true, 201)
+            .unwrap();
+        assert!(archive.released_schedule("release", 201).unwrap().is_none());
+        let posts: i64 = archive
+            .connection
+            .query_row(
+                "SELECT count(*) FROM native_schedule_posts WHERE key_id = 'release'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(posts, 0);
+    }
+
+    #[test]
+    fn network_authorization_requires_a_committed_recovery_record() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("archive.db");
+        let archive = Archive::open_encrypted_for_test(&path, &[42; 32]).unwrap();
+        let item = record("pending", "1@lid", State::Publishing);
+        let prior: i64 = archive
+            .connection
+            .pragma_query_value(None, "synchronous", |row| row.get(0))
+            .unwrap();
+        archive.begin_batch().unwrap();
+        assert!(archive.persist_schedule_before_publish(&item).is_err());
+        archive.end_batch().unwrap();
+        assert!(archive.schedule_record("pending").unwrap().is_none());
+        archive.persist_schedule_before_publish(&item).unwrap();
+        archive
+            .insert_schedule(&record("cancel", "1@lid", State::Scheduled))
+            .unwrap();
+        archive.begin_batch().unwrap();
+        assert!(
+            archive
+                .begin_schedule_cancel("cancel", State::Scheduled)
+                .is_err()
+        );
+        archive.end_batch().unwrap();
+        assert!(
+            archive
+                .begin_schedule_cancel("cancel", State::Scheduled)
+                .unwrap()
+        );
+        let after: i64 = archive
+            .connection
+            .pragma_query_value(None, "synchronous", |row| row.get(0))
+            .unwrap();
+        assert_eq!(prior, after);
+        drop(archive);
+        let reopened = Archive::open_encrypted_for_test(&path, &[42; 32]).unwrap();
+        reopened.recover_schedule_states().unwrap();
+        assert_eq!(
+            reopened
+                .schedule_record("pending")
+                .unwrap()
+                .unwrap()
+                .summary
+                .state,
+            State::Uncertain
+        );
+        assert_eq!(
+            reopened
+                .schedule_record("cancel")
+                .unwrap()
+                .unwrap()
+                .summary
+                .state,
+            State::CancelUncertain
+        );
+        assert!(reopened.mark_schedule_posted("cancel").unwrap());
+        assert!(
+            !reopened
+                .transition_schedule("cancel", State::Cancelling, State::Cancelled)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn stable_archive_migration_preserves_existing_rows_and_is_idempotent() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("archive.db");
+        let archive = Archive::open_encrypted_for_test(&path, &[41; 32]).unwrap();
+        archive.ensure_chat("fixture@lid", "Fixture").unwrap();
+        archive
+            .insert_message(
+                &crate::archive::tests::message("fixture@lid", "m", 100, false),
+                None,
+            )
+            .unwrap();
+        archive
+            .connection
+            .execute_batch(
+                "
+            DROP TABLE native_schedules;
+            DROP TABLE native_schedule_inbox;
+            DROP TABLE native_schedule_reveals;
+            DROP TABLE native_schedule_posts;
+            DROP TABLE native_schedule_unscheduled;
+            ALTER TABLE messages DROP COLUMN bot_edit_raw;
+        ",
+            )
+            .unwrap();
+        drop(archive);
+        for _ in 0..2 {
+            let reopened = Archive::open_encrypted_for_test(&path, &[41; 32]).unwrap();
+            assert!(reopened.message("fixture@lid", "m").unwrap().is_some());
+            assert!(
+                reopened
+                    .schedules_for_chat("fixture@lid")
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(reopened.bot_reply_placeholders(0).is_ok());
+        }
     }
 
     #[test]
