@@ -69,7 +69,9 @@ impl State {
     }
 
     pub fn can_cancel(self) -> bool {
-        matches!(self, Self::Scheduled | Self::Uncertain | Self::CancelUncertain)
+        // An uncertain cancellation may already have reached the server.
+        // Require reconciliation before repeating it.
+        matches!(self, Self::Scheduled | Self::Uncertain)
     }
 
     pub fn label(self) -> &'static str {
@@ -319,6 +321,7 @@ mod tests {
         assert!(State::from_code(8).is_none());
         assert!(State::Scheduled.can_cancel());
         assert!(State::Uncertain.can_cancel());
+        assert!(!State::CancelUncertain.can_cancel());
         assert!(!State::Posted.can_cancel());
         assert!(!State::Cancelled.can_cancel());
     }
