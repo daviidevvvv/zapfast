@@ -51,9 +51,12 @@ replies or external API. Do not copy upstream dependency implementations.
 
 ## Remaining blockers
 
-- Windows worktree is available; cargo check --locked --tests passed twice
-  (including the exact source commit 0accf7b). Focused test binary build
-  and live multi-device verification are separate gates.
+- Windows cargo check --locked --tests passed twice. All 31 focused
+  library tests passed. After extending the attachment menu regression
+  test to click all seven entries, cargo test --locked --all-targets
+  passed: 2938 passed, 0 failed, 23 ignored. The local debug executable
+  was built successfully. All-features checks, Clippy, documentation
+  checks and live multi-device verification remain separate gates.
 - Own-device history, phone-created schedules, post notices and cancellation
   history are implemented. Verify actual delivery with real protocol events.
 - Validate recovery after a crash during a failed SQLite settlement and
@@ -129,4 +132,4 @@ References:
 - Replaced the minute-by-minute local-time scan with Jiff's direct ambiguity-aware conversion (DST gaps/folds rejected).
 - Muse migration v3 retains only authoritative unreadable edited bot bodies separately from the original message payload; conditional reclassification preserves edited/revoked state and refuses stale bytes. Existing older edits whose latest body was never stored require history resync.
 - Added Rust regression fixtures using actual SDK-sealed test messages, archive persistence, out-of-order post/cancellation, payload retention and edited bot recovery.
-- Local verification: all five SQLite smoke-test groups passed using exact SQL extracted from source against synthetic in-memory tables; rustfmt completed and git diff --check passed. Windows cargo check --locked --tests passed with pinned Rust 1.98.0 (cold check 15m 44s; final source commit recheck 4.63s). No real account data accessed, no live messages sent. Full Rust test execution and live multi-device behavior still require confirmation.
+- Local verification: all five SQLite smoke-test groups passed using exact SQL extracted from source against synthetic in-memory tables; rustfmt completed and git diff --check passed. Windows cargo check --locked --tests passed with pinned Rust 1.98.0 (cold check 15m 44s; final source commit recheck 4.63s). No real account data accessed, no live messages sent. The default all-targets Rust test suite and debug build subsequently passed (2938 tests passed, zero failed, 23 ignored). Live multi-device behavior and the remaining all-features and static checks still require confirmation.
