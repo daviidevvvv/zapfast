@@ -21696,6 +21696,37 @@ mod tests {
     }
 
     #[test]
+    fn schedule_confirmation_is_request_scoped_and_preserves_a_new_draft() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _events) = App::headless(AppDirs::under(directory.path()), Settings::default());
+        let chat = "fixture@lid".to_owned();
+        app.open_chat = Some(chat.clone());
+        app.composer = "Original".into();
+        app.schedule_pending = Some(crate::scheduling::Pending {
+            request: 2, chat: chat.clone(), clear_text: Some("Original".into()),
+        });
+        app.apply_backend_event(Event::ScheduleFinished {
+            request: 1, chat: chat.clone(), result: Ok(crate::scheduling::State::Scheduled),
+        }, true);
+        assert!(app.schedule_pending.is_some());
+        assert_eq!(app.composer, "Original");
+        app.composer = "New draft".into();
+        app.apply_backend_event(Event::ScheduleFinished {
+            request: 2, chat: chat.clone(), result: Ok(crate::scheduling::State::Scheduled),
+        }, true);
+        assert!(app.schedule_pending.is_none());
+        assert_eq!(app.composer, "New draft");
+        app.schedule_pending = Some(crate::scheduling::Pending {
+            request: 3, chat: chat.clone(), clear_text: Some("New draft".into()),
+        });
+        app.apply_backend_event(Event::ScheduleFinished {
+            request: 3, chat, result: Err("Rejected".into()),
+        }, true);
+        assert!(app.schedule_pending.is_none());
+        assert_eq!(app.composer, "New draft");
+    }
+
+    #[test]
     fn failed_poll_requests_keep_the_draft_and_clear_pending_controls() {
         let directory = tempfile::tempdir().unwrap();
         let (mut app, events) =

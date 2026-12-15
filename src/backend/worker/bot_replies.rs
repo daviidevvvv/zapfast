@@ -19,6 +19,7 @@ const UNREADABLE: &str = "Meta AI reply";
 pub(super) fn invoked(base: &wa::Message) -> Option<&wa::Message> {
     base.bot_invoke_message
         .as_option()
+        .or_else(|| base.bot_forwarded_message.as_option())
         .and_then(|wrapper| wrapper.message.as_option())
         .map(|inner| inner.base_message())
 }
@@ -186,7 +187,6 @@ mod tests {
         }
     }
 
-
     fn unified_reply(data: Vec<u8>, parts: Vec<AIRichResponseSubMessage>) -> wa::Message {
         let mut unified =
             whatsapp_rust::waproto::whatsapp::AIRichResponseUnifiedResponse::default();
@@ -236,6 +236,21 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn a_forwarded_unified_reply_remains_readable() {
+        let reply = unified_reply(
+            br#"{"sections":[{"view_model":{"primitive":{"__typename":"FOATextPrimitive","text":"Forwarded answer"}}}]}"#.to_vec(),
+            Vec::new(),
+        );
+        let mut message = wa::Message::default();
+        message.bot_forwarded_message = MessageField::some({
+            let mut wrapper = wa::message::FutureProofMessage::default();
+            wrapper.message = MessageField::some(reply);
+            wrapper
+        });
+        assert_eq!(classify(&message), Some(Content::text("Forwarded answer")));
     }
 
     #[test]

@@ -116,6 +116,13 @@ pub struct Record {
     pub envelope: Vec<u8>,
 }
 
+impl Drop for Record {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.reveal_key.zeroize();
+    }
+}
+
 impl fmt::Debug for Record {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ScheduleRecord")
@@ -165,7 +172,11 @@ impl Form {
     pub fn relative(&mut self, now: i64, minutes: u32) {
         let at = now.saturating_add(i64::from(minutes) * 60);
         // Round up rather than unexpectedly choosing an earlier time.
-        let at = at.saturating_add(59).div_euclid(60).saturating_mul(60);
+        let at = if i64::from(minutes) * 60 >= MAX_DELAY {
+            at.div_euclid(60).saturating_mul(60)
+        } else {
+            at.saturating_add(59).div_euclid(60).saturating_mul(60)
+        };
         if let Ok(stamp) = jiff::Timestamp::from_second(at) {
             let when = stamp.to_zoned_datetime(jiff::tz::TimeZone::system());
             self.date = when.date().to_string();

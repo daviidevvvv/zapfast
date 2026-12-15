@@ -80,7 +80,8 @@ impl Archive {
                CASE WHEN state IN (5, 6, 7) THEN 1 ELSE 0 END,
                scheduled_at, key_id",
         )?;
-        stmt.query_map([chat], summary)?.collect()
+        let rows = stmt.query_map([chat], summary)?;
+        rows.collect()
     }
 
     pub(crate) fn schedule_record(&self, key_id: &str) -> Result<Option<Record>> {
@@ -90,8 +91,8 @@ impl Archive {
              FROM native_schedules WHERE key_id = ?1",
             [key_id],
             |row| {
-                let key: Vec<u8> = row.get(7)?;
-                let reveal_key = key.try_into().map_err(|_: Vec<u8>| {
+                let key = zeroize::Zeroizing::new(row.get::<_, Vec<u8>>(7)?);
+                let reveal_key = key.as_slice().try_into().map_err(|_| {
                     rusqlite::Error::InvalidColumnType(
                         7, "reveal_key".into(), rusqlite::types::Type::Blob,
                     )

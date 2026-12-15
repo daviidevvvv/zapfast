@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::scheduling::{self, Record, State, Summary};
-use whatsapp_rust::features::ScheduledAcknowledgement;
+use whatsapp_rust::features::{ScheduledAcknowledgement, ScheduledError};
 
 impl Worker {
     pub(super) fn schedule_finished(&self, request: u64, chat: &str, result: Result<State, String>) {
@@ -77,6 +77,11 @@ impl Worker {
                     ),
                     _ => (State::Uncertain, None),
                 },
+                Err(error @ (ScheduledError::Disabled
+                    | ScheduledError::MediaDisabled
+                    | ScheduledError::OutsideWindow { .. }
+                    | ScheduledError::InvalidTimestamp
+                    | ScheduledError::AccountChanged)) => (State::Rejected, Some(error.to_string())),
                 Err(_) => (State::Uncertain, None),
             };
             let _ = commands.send(Command::ScheduleSettled {

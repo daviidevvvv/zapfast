@@ -17025,6 +17025,38 @@ mod tests {
         assert_eq!(std::fs::read(&other).unwrap(), b"synthetic");
     }
 
+    /// Recover only an unedited bot placeholder, never a later edit or revoke.
+    #[test]
+    fn bot_backfill_keeps_later_edits_and_revokes() {
+        let (mut worker, _events, _inbox, _wa) = super::receipt_tests::worker();
+        let chat = "fixture@bot";
+        worker.archive.ensure_chat(chat, "Fixture").unwrap();
+        let mut rich = wa::AIRichResponseMessage::default();
+        let mut unified = wa::AIRichResponseUnifiedResponse::default();
+        unified.data = Some(br#"{"sections":[{"view_model":{"primitive":{"__typename":"FOATextPrimitive","text":"Recovered answer"}}}]}"#.to_vec().into());
+        rich.unified_response = MessageField::some(unified);
+        let mut raw = wa::Message::default();
+        raw.rich_response_message = MessageField::some(rich);
+        for id in ["plain", "edited", "revoked"] {
+            let mut row = crate::archive::tests::message(chat, id, 100, false);
+            row.content = if id == "revoked" {
+                Content::Revoked
+            } else {
+                Content::Unsupported { what: "Meta AI reply".into() }
+            };
+            row.edited = id == "edited";
+            worker.archive.insert_message(&row, Some(&raw.encode_to_vec())).unwrap();
+        }
+        worker.backfill_bot_replies();
+        assert_eq!(worker.archive.message(chat, "plain").unwrap().unwrap().content,
+            Content::text("Recovered answer"));
+        assert!(matches!(worker.archive.message(chat, "edited").unwrap().unwrap().content,
+            Content::Unsupported { .. }));
+        assert_eq!(worker.archive.message(chat, "revoked").unwrap().unwrap().content, Content::Revoked);
+        worker.backfill_bot_replies();
+        assert_eq!(worker.archive.meta("bot_replies_unified").unwrap().as_deref(), Some("1"));
+    }
+
     /// A failed derived-row write keeps the album backfill retryable and preserves local paths.
     #[test]
     fn failed_album_backfill_retries_without_losing_downloaded_media() {

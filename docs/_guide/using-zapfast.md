@@ -161,6 +161,26 @@ Availability depends on what the phone sends; messages deleted for you stay
 deleted. This action does not require unlinking your account or clearing the
 archive.
 
+## Scheduled messages (fork DEV)
+
+The Davide fork's experimental native scheduling dialog is available from the
+composer's plus menu or by right-clicking Send. It uses WhatsApp's scheduling
+protocol, not a local send timer. Write a text message, choose a date and time
+in the computer's local time zone, or select a quick time. A personal offset
+can be saved per account. The SDK checks whether the server has enabled
+scheduling for the account and enforces its time window.
+
+Use Scheduled messages in the same chat's composer menu to review schedules
+created by this ZapFast and explicitly confirm a cancellation. A missing ACK
+is shown as uncertain, not as success or an automatic retry. Check the phone
+before repeating an uncertain operation.
+
+This development branch has not completed Windows compilation, live delivery
+or cancellation testing. It does not yet reconstruct schedules created on the
+phone, incoming conditional-reveal messages, or all missed post events after a
+restart. It supports manually composed text only; attachments, quotes,
+recurrence, and bulk automation are not part of this first implementation.
+
 ## Selecting messages
 
 Choose **Select messages** in the chat's menu (the three dots at the top),
