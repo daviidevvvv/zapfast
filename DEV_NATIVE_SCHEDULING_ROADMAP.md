@@ -51,18 +51,17 @@ replies or external API. Do not copy upstream dependency implementations.
 
 ## Remaining blockers
 
-- The Windows laptop appeared online but Desktop Commander did not answer
-  the terminal request. No Rust build or test suite has run.
-- Own-device history and phone-created schedules still need dedicated
-  integration; history classification deliberately hides sealed bodies
-  rather than showing them before authorization. Live receive/cancel is
-  implemented but must be tested with actual protocol events.
-- Verify sender-side chat display after a server post, cancellation replay
-  across history, recovery after a crash during a failed SQLite settlement,
-  terminal outgoing key/payload retention and bounded tombstone cleanup.
-- Muse edited history, task notifications and additional structured content
-  require verified schema evidence; never recover stale edits or execute bot
-  actions. Local-time direct conversion and server-specific window remain.
+- Windows worktree is available; cargo check --locked --tests passed twice
+  (including the exact source commit 0accf7b). Focused test binary build
+  and live multi-device verification are separate gates.
+- Own-device history, phone-created schedules, post notices and cancellation
+  history are implemented. Verify actual delivery with real protocol events.
+- Validate recovery after a crash during a failed SQLite settlement and
+  bounded tombstone retention. Terminal outgoing crypto payload cleanup
+  and direct local-time conversion are implemented.
+- Muse edited bodies now have an authoritative recovery path. Older edits
+  without preserved bodies need history resync. Task notifications and
+  additional structured content still require verified schema evidence.
 - Do not merge main, publish releases, access private chat archives or run a
   live-account send without explicit validation and consent.
 
@@ -82,10 +81,10 @@ replies or external API. Do not copy upstream dependency implementations.
    server acknowledgement and the phone's scheduled list, restart ZapFast,
    test actual delivery with ZapFast closed, and test a separate cancellation.
    Verify recipient visibility and time zone. Unknown ACKs must remain unknown.
-5. Validate live conditional reveal/cancellation and out-of-order notices;
-   implement own-device history and complete phone-created schedule import,
-   post receipts after offline periods, and canonical JID reconciliation. Do not declare complete cross-device support until
-   tested. Validate group cancellation after checking the newer SDK fixes.
+5. Validate live conditional reveal/cancellation, own-device history, phone-
+   created schedules, post receipts after offline periods and canonical JID
+   reconciliation. Do not declare complete cross-device support until tested.
+   Validate group cancellation after checking the newer SDK fixes.
 6. Only after regression and real-account tests, consider a new stable build.
 
 ## Next selected improvements (not yet implemented)
@@ -130,4 +129,4 @@ References:
 - Replaced the minute-by-minute local-time scan with Jiff's direct ambiguity-aware conversion (DST gaps/folds rejected).
 - Muse migration v3 retains only authoritative unreadable edited bot bodies separately from the original message payload; conditional reclassification preserves edited/revoked state and refuses stale bytes. Existing older edits whose latest body was never stored require history resync.
 - Added Rust regression fixtures using actual SDK-sealed test messages, archive persistence, out-of-order post/cancellation, payload retention and edited bot recovery.
-- Local verification: all five SQLite smoke-test groups passed using exact SQL extracted from source against synthetic in-memory tables; rustfmt completed and git diff --check passed. Windows cargo check --locked --tests started with pinned Rust 1.98.0. No real account data accessed, no live messages sent. Full Rust build/tests and live multi-device behavior still require confirmation.
+- Local verification: all five SQLite smoke-test groups passed using exact SQL extracted from source against synthetic in-memory tables; rustfmt completed and git diff --check passed. Windows cargo check --locked --tests passed with pinned Rust 1.98.0 (cold check 15m 44s; final source commit recheck 4.63s). No real account data accessed, no live messages sent. Full Rust test execution and live multi-device behavior still require confirmation.
