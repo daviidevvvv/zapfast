@@ -138,7 +138,7 @@ pub struct SttConfig {
     pub google_model: String,
     pub google_models: Vec<String>,
     pub debug: bool,
-    pub proxy: Option<reqwest::Proxy>,
+    pub proxy: Result<Option<reqwest::Proxy>, String>,
 }
 
 impl SttConfig {
@@ -701,10 +701,16 @@ impl SttEngine {
             let event = match kind {
                 KeyKind::Groq => SttEvent::KeyTested {
                     kind,
-                    result: verify_groq_key(&trimmed, &config.model, config.proxy.as_ref()),
+                    result: match &config.proxy {
+                        Ok(proxy) => verify_groq_key(&trimmed, &config.model, proxy.as_ref()),
+                        Err(err) => Err(err.clone()),
+                    },
                 },
                 KeyKind::Google => SttEvent::GoogleCatalog {
-                    result: fetch_google_catalog(&trimmed, config.proxy.as_ref()),
+                    result: match &config.proxy {
+                        Ok(proxy) => fetch_google_catalog(&trimmed, proxy.as_ref()),
+                        Err(err) => Err(err.clone()),
+                    },
                 },
             };
             let _ = tx.send(event);
@@ -951,7 +957,8 @@ fn run_transcription(
         fs::read(path).map_err(|err| format!("Impossibile leggere il file audio: {err}"))?;
     let clean_mime = sanitize_audio_mime(mime, path);
     let filename = audio_filename(path, &clean_mime);
-    let client = build_http_client(config.proxy.as_ref(), HTTP_TIMEOUT_SECS)?;
+    let proxy = config.proxy.as_ref().map_err(Clone::clone)?;
+    let client = build_http_client(proxy.as_ref(), HTTP_TIMEOUT_SECS)?;
 
     let has_groq = !config.groq_api_key.is_empty();
     let has_google = !config.google_api_key.is_empty();
@@ -1906,7 +1913,8 @@ pub fn ui_voice_bubble(
                                 text: entry.text.clone(),
                             });
                         }
-                        ui.label(
+                        crate::bidi::label(
+                            ui,
                             RichText::new(format!("{} · {}", entry.provider, entry.model))
                                 .font(theme::regular(10.5))
                                 .color(palette.secondary),
@@ -1982,11 +1990,13 @@ fn transcript_card(
             } else {
                 palette.text
             };
-            let label =
-                egui::Label::new(RichText::new(text).font(theme::regular(13.0)).color(color))
-                    .wrap()
-                    .selectable(true)
-                    .sense(egui::Sense::click());
+            let label = crate::bidi::label_widget(
+                ui,
+                RichText::new(text).font(theme::regular(13.0)).color(color),
+                egui::TextWrapMode::Wrap,
+            )
+            .selectable(true)
+            .sense(egui::Sense::click());
             ui.add(label);
         });
     });
@@ -2139,7 +2149,7 @@ pub fn ui_google_models_block(
     for (index, model) in models.iter().enumerate() {
         ui.push_id(("stt-google-fallback", model), |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(format!("{}. {model}", index + 1));
+                crate::bidi::label(ui, format!("{}. {model}", index + 1));
                 if ui.add_enabled(index > 0, egui::Button::new("↑")).clicked() {
                     operation = Some((index, 0));
                 }
@@ -2173,10 +2183,11 @@ pub fn ui_google_models_block(
 
     ui.separator();
     ui.horizontal_wrapped(|ui| {
+        use crate::bidi::TextEditExt as _;
         let edit = ui.add(
             egui::TextEdit::singleline(&mut stt.google_model_draft)
                 .id(Id::unique("stt-custom-google-model"))
-                .hint_text("gemini-transcribe-…")
+                .bidi_hint_text(ui, "gemini-transcribe-…", egui::TextStyle::Body)
                 .desired_width(220.0_f32.min(ui.available_width())),
         );
         theme::reveal_focus(&edit);
@@ -2201,13 +2212,16 @@ pub fn ui_google_models_block(
     if !stt.google_model_draft.trim().is_empty() {
         match parse_google_model(&stt.google_model_draft) {
             None => {
-                ui.label("ID Gemini non valido o modello Live/TTS non supportato.");
+                crate::bidi::label(
+                    ui,
+                    "ID Gemini non valido o modello Live/TTS non supportato.",
+                );
             }
             Some(candidate) if models.contains(&candidate) => {
-                ui.label("Modello già presente.");
+                crate::bidi::label(ui, "Modello già presente.");
             }
             Some(_) if models.len() >= MAX_GOOGLE_MODELS => {
-                ui.label(format!("Massimo {MAX_GOOGLE_MODELS} modelli."));
+                crate::bidi::label(ui, format!("Massimo {MAX_GOOGLE_MODELS} modelli."));
             }
             Some(_) => {}
         }
@@ -2314,10 +2328,11 @@ fn key_editor_row(
         } else {
             (avail - 16.0).clamp(80.0, 260.0)
         };
+        use crate::bidi::TextEditExt as _;
         let edit = egui::TextEdit::singleline(draft)
             .id(Id::unique(("stt-key-input", spec.kind as u8)))
             .password(!*reveal)
-            .hint_text(spec.hint)
+            .bidi_hint_text(ui, spec.hint, egui::TextStyle::Body)
             .desired_width(input_width);
         let response = ui.add(edit);
         theme::reveal_focus(&response);
@@ -2546,7 +2561,7 @@ mod tests {
             google_model: AUTO_GOOGLE_MODEL.to_owned(),
             google_models: default_google_models(),
             debug: false,
-            proxy: None,
+            proxy: Ok(None),
         };
 
         let result =
@@ -2612,7 +2627,7 @@ mod tests {
             google_model: "gemini-3.5-flash-lite".to_owned(),
             google_models: default_google_models(),
             debug: false,
-            proxy: None,
+            proxy: Ok(None),
         };
 
         let result =

@@ -21,11 +21,13 @@ pub mod call_diag;
 pub mod call_tones;
 pub mod calls;
 pub mod camera;
+pub mod caret;
 #[cfg(target_os = "linux")]
 pub mod clipboard;
 #[cfg(any(test, feature = "demo"))]
 pub mod demo;
 pub mod diagnostics;
+pub mod downloaded;
 pub mod emoji;
 pub mod fork_update;
 pub mod geo;
@@ -34,6 +36,7 @@ pub mod i18n;
 pub mod image_cache;
 pub mod image_preview;
 pub mod ime;
+pub mod keep_awake;
 pub mod lottie;
 #[cfg(target_os = "macos")]
 pub mod macos;
@@ -54,12 +57,14 @@ pub mod safety;
 pub mod scheduling;
 pub mod settings;
 pub mod single_instance;
+pub mod sounds;
 pub mod sticker_meta;
 pub mod sticker_search;
 pub mod stt;
 pub mod target;
 pub mod theme;
 pub mod timestretch;
+pub mod tls;
 pub mod transcript;
 pub mod transport;
 pub mod ui;

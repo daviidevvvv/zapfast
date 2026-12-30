@@ -46,12 +46,17 @@ pub fn compose(app: &mut App, ui: &mut egui::Ui, chat: &str) {
     let now = crate::util::now();
 
     ui.add_enabled_ui(!pending, |ui| {
+        use crate::bidi::TextEditExt as _;
         ui.add(
             egui::TextEdit::multiline(&mut app.schedule_form.text)
                 .id_salt("native-schedule-text")
                 .desired_rows(3)
                 .desired_width(f32::INFINITY)
-                .hint_text(tr(locale, "Write a message", "Scrivi un messaggio")),
+                .bidi_hint_text(
+                    ui,
+                    tr(locale, "Write a message", "Scrivi un messaggio"),
+                    egui::TextStyle::Body,
+                ),
         );
         theme::text(
             ui,
@@ -261,7 +266,7 @@ pub fn manage(app: &mut App, ui: &mut egui::Ui, chat: &str) {
                 {
                     page -= 1;
                 }
-                ui.label(format!("{} / {}", page + 1, pages));
+                crate::bidi::label(ui, format!("{} / {}", page + 1, pages));
                 if ui
                     .add_enabled(
                         page + 1 < pages,
